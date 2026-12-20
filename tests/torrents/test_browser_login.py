@@ -204,3 +204,13 @@ async def test_browser_logins_run_one_at_a_time(monkeypatch):
         browser_login.login_in_browser(tracker_title="B", **kwargs),
     )
     assert peak == 1
+
+
+def test_cookie_host_matching():
+    from torrents.browser_login import _cookie_matches_host
+
+    assert _cookie_matches_host(".rutracker.org", "rutracker.org")
+    assert _cookie_matches_host("rutracker.org", "rutracker.org")
+    assert _cookie_matches_host(".kinozal.guru", "kinozal.guru")
+    assert not _cookie_matches_host(".evil-rutracker.org", "rutracker.org")
+    assert not _cookie_matches_host("other.org", "rutracker.org")

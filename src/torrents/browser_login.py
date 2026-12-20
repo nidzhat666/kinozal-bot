@@ -142,6 +142,11 @@ async def resolve_cdp_endpoint(cdp_url: str) -> str:
     return urlunsplit(parts._replace(netloc=netloc))
 
 
+def _cookie_matches_host(domain: str, host: str) -> bool:
+    domain = domain.lstrip(".")
+    return host == domain or host.endswith(f".{domain}")
+
+
 def _matching(cookies: list[dict], names: tuple[str, ...]) -> bool:
     present = {cookie["name"] for cookie in cookies if cookie.get("value")}
     return all(name in present for name in names)
@@ -294,7 +299,13 @@ async def _login_in_browser(
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
 
             async def read_cookies() -> list[dict]:
-                return list(await context.cookies(base_url))
+                # All of the tracker's cookies, whatever their path: RuTracker
+                # sets bb_session on /forum/, which cookies(base_url) skips.
+                return [
+                    cookie
+                    for cookie in await context.cookies()
+                    if _cookie_matches_host(cookie.get("domain", ""), host)
+                ]
 
             if fresh:
                 await context.clear_cookies(domain=host)
