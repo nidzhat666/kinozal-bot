@@ -17,7 +17,10 @@ from models.movie_detail_service_types import (
     TorrentDetails,
 )
 from services.exceptions import KinozalApiError
+from torrents.auth_cache import CachedAuth
+from torrents.browser_login import BrowserLoginError, configured_settings, login_in_browser
 from torrents.interfaces import DownloadResult, TorrentProviderProtocol
+from torrents.session import TrackerSession
 from utilities import kinozal_utils
 from utilities.kinozal_utils import get_url
 from utilities.logger_utils import get_provider_logger
@@ -27,6 +30,13 @@ if TYPE_CHECKING:
     from models.search_provider_types import MediaDetails
 
 PROVIDER_NAME = "kinozal"
+
+_AUTH_TTL_SECONDS = 30 * 60
+_AUTH_FAILURE_COOLDOWN = 60
+
+
+class _SessionExpiredError(KinozalApiError):
+    """Kinozal answered a download with a page: the login cookies stopped working."""
 
 
 @dataclass(slots=True)
@@ -43,6 +53,7 @@ async def _search_movies(
     *,
     requested_item: str | None = None,
     requested_type: str | None = None,
+    session: TrackerSession | None = None,
 ) -> list[MovieSearchResult]:
     started_at = perf_counter()
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="search_start")
@@ -53,7 +64,7 @@ async def _search_movies(
         requested_type=requested_type,
     )
 
-    raw_items = await _fetch_search_items(query)
+    raw_items = await _fetch_search_items(query, session=session)
     if not raw_items:
         duration_ms = int((perf_counter() - started_at) * 1000)
         logger = logger.bind(operation="search_no_results")
@@ -102,9 +113,11 @@ async def _search_movies(
     return movies
 
 
-async def _fetch_search_items(query: str) -> list[_RawSearchItem]:
+async def _fetch_search_items(
+    query: str, *, session: TrackerSession | None = None
+) -> list[_RawSearchItem]:
     params = {"s": query, "t": 1, "g": 3}
-    html = await _get_text("/browse.php", params=params)
+    html = await _get_text("/browse.php", params=params, session=session)
     return _parse_search_results(html)
 
 
@@ -123,44 +136,54 @@ def _build_movie_search_result(
     )
 
 
-async def _fetch_movie_details(movie_id: int | str) -> MovieDetails:
+async def _fetch_movie_details(
+    movie_id: int | str, session: TrackerSession | None = None
+) -> MovieDetails:
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="fetch_details")
     logger.debug("Fetching movie details", movie_id=str(movie_id))
-    html = await _get_text("/details.php", params={"id": movie_id})
+    html = await _get_text("/details.php", params={"id": movie_id}, session=session)
     return _parse_movie_details(html, movie_id)
 
 
-async def _get_text(path: str, *, params: dict[str, str | int] | None = None) -> str:
+async def _get_text(
+    path: str,
+    *,
+    params: dict[str, str | int] | None = None,
+    session: TrackerSession | None = None,
+) -> str:
     url = get_url(path)
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="http_request")
     start_time = perf_counter()
 
     try:
-        async with httpx.AsyncClient(follow_redirects=True) as client:
-            response = await client.get(url, params=params)
-            duration_ms = int((perf_counter() - start_time) * 1000)
-            logger.info(
-                "HTTP request",
+        if session is not None:
+            response = await session.get(url, params=params)
+        else:
+            async with httpx.AsyncClient(follow_redirects=True) as client:
+                response = await client.get(url, params=params)
+        duration_ms = int((perf_counter() - start_time) * 1000)
+        logger.info(
+            "HTTP request",
+            method="GET",
+            url=str(response.url),
+            status_code=response.status_code,
+            duration_ms=duration_ms,
+        )
+        if response.status_code != 200:
+            error_type = "HTTPError"
+            error_message = (
+                f"Kinozal request to {response.url} failed with status {response.status_code}."
+            )
+            logger = logger.bind(operation="http_error")
+            logger.error(
+                "HTTP error",
                 method="GET",
                 url=str(response.url),
-                status_code=response.status_code,
-                duration_ms=duration_ms,
+                error_type=error_type,
+                error_message=error_message,
             )
-            if response.status_code != 200:
-                error_type = "HTTPError"
-                error_message = (
-                    f"Kinozal request to {response.url} failed with status {response.status_code}."
-                )
-                logger = logger.bind(operation="http_error")
-                logger.error(
-                    "HTTP error",
-                    method="GET",
-                    url=str(response.url),
-                    error_type=error_type,
-                    error_message=error_message,
-                )
-                raise KinozalApiError(error_message)
-            return response.text
+            raise KinozalApiError(error_message)
+        return response.text
     except httpx.HTTPError as exc:
         duration_ms = int((perf_counter() - start_time) * 1000)
         error_type = type(exc).__name__
@@ -351,41 +374,40 @@ def _extract_span_text(soup: BeautifulSoup, label: str) -> str:
 
 async def _download_movie(
     movie_id: int | str,
-    credentials: dict[str, str],
+    session: TrackerSession,
 ) -> DownloadResult:
     started_at = perf_counter()
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="download_start")
     logger.info("Download started", movie_id=str(movie_id))
 
-    cookies = await _authenticate(credentials)
     url = get_url(f"/download.php?id={movie_id}")
 
     try:
         http_start = perf_counter()
-        async with httpx.AsyncClient(cookies=cookies, follow_redirects=True) as client:
-            response = await client.get(url)
-            http_duration_ms = int((perf_counter() - http_start) * 1000)
-            logger = logger.bind(operation="http_request")
-            logger.info(
-                "HTTP request",
+        response = await session.get(url)
+        http_duration_ms = int((perf_counter() - http_start) * 1000)
+        logger = logger.bind(operation="http_request")
+        logger.info(
+            "HTTP request",
+            method="GET",
+            url=str(response.url),
+            status_code=response.status_code,
+            duration_ms=http_duration_ms,
+        )
+        if response.status_code != 200:
+            error_type = "HTTPError"
+            error_message = f"Failed to download movie {movie_id}: HTTP {response.status_code}."
+            logger = logger.bind(operation="http_error")
+            logger.error(
+                "HTTP error",
                 method="GET",
                 url=str(response.url),
-                status_code=response.status_code,
-                duration_ms=http_duration_ms,
+                error_type=error_type,
+                error_message=error_message,
             )
-            if response.status_code != 200:
-                error_type = "HTTPError"
-                error_message = f"Failed to download movie {movie_id}: HTTP {response.status_code}."
-                logger = logger.bind(operation="http_error")
-                logger.error(
-                    "HTTP error",
-                    method="GET",
-                    url=str(response.url),
-                    error_type=error_type,
-                    error_message=error_message,
-                )
-                raise KinozalApiError(error_message)
-            payload = response.content
+            raise KinozalApiError(error_message)
+        payload = response.content
+        content_type = response.headers.get("content-type", "").lower()
     except httpx.HTTPError as exc:
         http_duration_ms = int((perf_counter() - http_start) * 1000)
         error_type = type(exc).__name__
@@ -416,6 +438,19 @@ async def _download_movie(
         )
         raise KinozalApiError(error_message)
 
+    if "text/html" in content_type:
+        error_message = (
+            f"Failed to download torrent {movie_id}: received an HTML page instead of a file. "
+            "The session may have expired or Cloudflare may be blocking requests."
+        )
+        logger.bind(operation="download_error").error(
+            "Download error",
+            movie_id=str(movie_id),
+            error_type="DownloadError",
+            error_message=error_message,
+        )
+        raise _SessionExpiredError(error_message)
+
     target = Path(tempfile.gettempdir()) / f"{movie_id}.torrent"
     async with aiofile.async_open(target, "wb") as file_handle:
         await file_handle.write(payload)
@@ -433,103 +468,51 @@ async def _download_movie(
     return DownloadResult(file_path=str(target), filename=target.name)
 
 
-async def _authenticate(credentials: dict[str, str]) -> dict[str, str]:
+async def _authenticate(
+    credentials: dict[str, str],
+    *,
+    session: TrackerSession,
+    fresh: bool = False,
+) -> dict[str, str]:
+    """Log in through the noVNC browser sidecar and return the session cookies."""
     started_at = perf_counter()
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="auth_start")
-    logger.info("Authentication started")
+    logger.info("Authentication started", fresh=fresh)
 
     username = credentials.get("username")
     password = credentials.get("password")
     if not username or not password:
-        error_type = "AuthenticationError"
-        error_message = "Kinozal download requires username and password credentials."
-        logger = logger.bind(operation="auth_failed")
-        logger.error(
-            "Authentication failed",
-            error_type=error_type,
-            error_message=error_message,
-        )
-        raise KinozalApiError(error_message)
+        raise KinozalApiError("Kinozal login requires username and password credentials.")
 
-    url = kinozal_utils.get_url("/takelogin.php")
-    data = {"username": username, "password": password}
-    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    settings = configured_settings()
+    if settings is None:
+        raise KinozalApiError(
+            "Kinozal login needs the browser sidecar: BROWSER_CDP_URL is not set."
+        )
 
     try:
-        http_start = perf_counter()
-        async with httpx.AsyncClient(follow_redirects=True) as client:
-            response = await client.post(url, data=data, headers=headers)
-            http_duration_ms = int((perf_counter() - http_start) * 1000)
-            logger = logger.bind(operation="http_request")
-            logger.info(
-                "HTTP request",
-                method="POST",
-                url=url,
-                status_code=response.status_code,
-                duration_ms=http_duration_ms,
-            )
-            if response.status_code != 200:
-                error_type = "HTTPError"
-                error_message = f"Kinozal authentication failed with status {response.status_code}."
-                logger = logger.bind(operation="http_error")
-                logger.error(
-                    "HTTP error",
-                    method="POST",
-                    url=url,
-                    error_type=error_type,
-                    error_message=error_message,
-                )
-                raise KinozalApiError(error_message)
-
-            # Extract cookies from response and client cookie jar
-            cookies = {}
-            for cookie_name, cookie_value in response.cookies.items():
-                cookies[cookie_name] = cookie_value
-            try:
-                client_cookies = dict(client.cookies)
-                cookies.update(client_cookies)
-            except (AttributeError, TypeError, ValueError):
-                try:
-                    if hasattr(client.cookies, "jar"):
-                        for cookie in client.cookies.jar:
-                            cookies[cookie.name] = cookie.value
-                except (AttributeError, TypeError):
-                    pass
-    except httpx.HTTPError as exc:
-        http_duration_ms = int((perf_counter() - http_start) * 1000)
-        error_type = type(exc).__name__
-        error_message = f"HTTP client error during Kinozal authentication: {exc}"
-        logger = logger.bind(operation="http_error")
-        logger.error(
-            "HTTP error",
-            method="POST",
-            url=url,
-            error_type=error_type,
+        cookies = await login_in_browser(
+            settings=settings,
+            session=session,
+            tracker_title="Kinozal",
+            base_url=kinozal_utils.get_url(),
+            login_url=kinozal_utils.get_url("/login.php"),
+            credential_fields={"username": username, "password": password},
+            success_cookie_names=("uid", "pass"),
+            fresh=fresh,
+        )
+    except BrowserLoginError as exc:
+        error_message = f"Failed to authenticate on Kinozal: {exc}"
+        logger.bind(operation="auth_failed").error(
+            "Authentication failed",
+            error_type=type(exc).__name__,
             error_message=error_message,
-            duration_ms=http_duration_ms,
-            exc_info=True,
         )
         raise KinozalApiError(error_message) from exc
 
-    uid_cookie = cookies.get("uid")
-    pass_cookie = cookies.get("pass")
-    if not uid_cookie or not pass_cookie:
-        duration_ms = int((perf_counter() - started_at) * 1000)
-        error_type = "AuthenticationError"
-        error_message = "Kinozal authentication cookies are missing."
-        logger = logger.bind(operation="auth_failed")
-        logger.error(
-            "Authentication failed",
-            error_type=error_type,
-            error_message=error_message,
-            duration_ms=duration_ms,
-        )
-        raise KinozalApiError(error_message)
-
     duration_ms = int((perf_counter() - started_at) * 1000)
-    logger = logger.bind(operation="auth_success")
-    logger.info("Authentication success", duration_ms=duration_ms)
-    return {"uid": uid_cookie, "pass": pass_cookie}
+    logger.bind(operation="auth_success").info("Authentication success", duration_ms=duration_ms)
+    return cookies
 
 
 class KinozalTorrentProvider(TorrentProviderProtocol):
@@ -539,6 +522,28 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
 
     def __init__(self, *, credentials: dict[str, str] | None = None) -> None:
         self._credentials = credentials or {}
+        self._session = TrackerSession()
+        self._fresh_login = False
+        self._auth = CachedAuth(
+            self._login,
+            ttl=_AUTH_TTL_SECONDS,
+            failure_cooldown=_AUTH_FAILURE_COOLDOWN,
+            fallback_on_failure=False,
+        )
+
+    async def _login(self) -> dict[str, str]:
+        cookies = await _authenticate(
+            self._credentials,
+            session=self._session,
+            fresh=self._fresh_login,
+        )
+        self._fresh_login = False
+        return cookies
+
+    async def _get_cookies(self) -> dict[str, str]:
+        if not self._credentials.get("username") or not self._credentials.get("password"):
+            raise KinozalApiError("Kinozal download requires username and password credentials.")
+        return await self._auth.get()
 
     @property
     def base_url(self) -> str:
@@ -560,6 +565,7 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
             query,
             requested_item=requested_item,
             requested_type=requested_type,
+            session=self._session,
         )
 
     def build_queries(
@@ -580,7 +586,16 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
         )
 
     async def get_movie_detail(self, movie_id: int | str) -> MovieDetails:
-        return await _fetch_movie_details(movie_id)
+        return await _fetch_movie_details(movie_id, session=self._session)
 
     async def download_movie(self, movie_id: int | str) -> DownloadResult:
-        return await _download_movie(movie_id, self._credentials)
+        await self._get_cookies()
+        try:
+            return await _download_movie(movie_id, self._session)
+        except _SessionExpiredError:
+            # Log in again from scratch (the browser's cookies are stale too)
+            # and give the download one more go.
+            self._fresh_login = True
+            self._auth.invalidate()
+            await self._get_cookies()
+            return await _download_movie(movie_id, self._session)

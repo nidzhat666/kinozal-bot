@@ -1,0 +1,302 @@
+"""Human-in-the-loop tracker login through a remote Chromium shown over noVNC.
+
+The bot drives a Chromium that runs in the ``browser`` sidecar (see
+``browser/``) over the Chrome DevTools Protocol. It opens the tracker's login
+page, fills in the credentials and, if the tracker does not let it in on its
+own, sends the owner a noVNC link. The owner solves the captcha in that
+browser; the bot notices the authentication cookies, copies them into the
+``TrackerSession`` and carries on.
+
+The browser profile is persistent, so a later login usually finds the tracker
+cookies already there and finishes without bothering anyone.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
+from urllib.parse import urlsplit, urlunsplit
+
+from utilities.logger_utils import get_provider_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from torrents.session import TrackerSession
+
+_POLL_INTERVAL_SECONDS = 2.0
+# Give a plain login (no captcha shown) a moment before pinging the owner.
+_SILENT_GRACE_SECONDS = 6.0
+
+_SUBMIT_WHEN_READY_JS = """
+() => {
+  const password = document.querySelector('input[type="password"]');
+  if (!password || !password.form) return "no-form";
+  if (!password.value) return "empty";
+  const form = password.form;
+  const token = form.querySelector('[name="cf-turnstile-response"]')
+    || document.querySelector('[name="cf-turnstile-response"]');
+  if (token && !token.value) return "captcha";
+  const button = form.querySelector('[type="submit"]');
+  form.requestSubmit(button || undefined);
+  return "submitted";
+}
+"""
+
+
+class BrowserLoginError(Exception):
+    """The browser login did not finish (timeout, browser unreachable...)."""
+
+
+class _Page(Protocol):
+    async def goto(self, url: str, **kwargs: object) -> object: ...
+    async def evaluate(self, expression: str, arg: object = None) -> object: ...
+    async def bring_to_front(self) -> None: ...
+    async def close(self) -> None: ...
+    def locator(self, selector: str) -> object: ...
+
+
+_notifier: Callable[[str], Awaitable[None]] | None = None
+
+
+def set_login_notifier(notifier: Callable[[str], Awaitable[None]] | None) -> None:
+    """Register how the owner is told to open noVNC (set by ``bot.main``)."""
+    global _notifier
+    _notifier = notifier
+
+
+async def _notify(text: str) -> None:
+    logger = get_provider_logger("browser_login")
+    if _notifier is None:
+        logger.warning("No login notifier configured", text=text)
+        return
+    try:
+        await _notifier(text)
+    except Exception as exc:
+        logger.error("Failed to send login notification", error_message=str(exc), exc_info=True)
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserLoginSettings:
+    cdp_url: str
+    novnc_url: str | None
+    timeout_seconds: float
+
+
+def configured_settings() -> BrowserLoginSettings | None:
+    """Settings from the environment, or ``None`` when manual login is off."""
+    from bot.config import BROWSER_CDP_URL, BROWSER_LOGIN_TIMEOUT_SECONDS, NOVNC_PUBLIC_URL
+
+    if not BROWSER_CDP_URL:
+        return None
+    return BrowserLoginSettings(
+        cdp_url=BROWSER_CDP_URL,
+        novnc_url=NOVNC_PUBLIC_URL,
+        timeout_seconds=BROWSER_LOGIN_TIMEOUT_SECONDS,
+    )
+
+
+async def resolve_cdp_endpoint(cdp_url: str) -> str:
+    """Replace the host name with its IP address.
+
+    Chrome's DevTools HTTP server refuses requests whose ``Host`` header is a
+    name other than ``localhost`` (DNS-rebinding protection), and inside Docker
+    the sidecar is reached as ``browser``.
+    """
+    parts = urlsplit(cdp_url)
+    host = parts.hostname
+    if not host or host == "localhost":
+        return cdp_url
+    try:
+        socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET, host)
+        return cdp_url
+    except OSError:
+        pass
+
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, parts.port, family=socket.AF_INET)
+    if not infos:
+        raise BrowserLoginError(f"Cannot resolve browser host {host!r}")
+    address = infos[0][4][0]
+    netloc = f"{address}:{parts.port}" if parts.port else address
+    return urlunsplit(parts._replace(netloc=netloc))
+
+
+def _matching(cookies: list[dict], names: tuple[str, ...]) -> bool:
+    present = {cookie["name"] for cookie in cookies if cookie.get("value")}
+    return all(name in present for name in names)
+
+
+def _adopt(session: TrackerSession, cookies: list[dict], user_agent: str | None) -> dict[str, str]:
+    for cookie in cookies:
+        session.cookies.set(
+            cookie["name"],
+            cookie["value"],
+            domain=cookie.get("domain", ""),
+            path=cookie.get("path", "/"),
+        )
+    if user_agent:
+        # cf_clearance is bound to the User-Agent that earned it.
+        session.user_agent = user_agent
+    return session.cookie_dict()
+
+
+async def _fill_credentials(page: _Page, credential_fields: dict[str, str]) -> None:
+    for name, value in credential_fields.items():
+        field = page.locator(f'input[name="{name}"]')
+        try:
+            if await field.count() and not await field.first.input_value():
+                await field.first.fill(value)
+        except Exception:  # the page may navigate under us; retried next tick
+            continue
+
+
+async def wait_for_login(
+    *,
+    page: _Page,
+    read_cookies: Callable[[], Awaitable[list[dict]]],
+    credential_fields: dict[str, str],
+    success_cookie_names: tuple[str, ...],
+    tracker_title: str,
+    novnc_url: str | None,
+    timeout_seconds: float,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    clock: Callable[[], float] | None = None,
+) -> list[dict]:
+    """Poll the page until the tracker issues its auth cookies.
+
+    Fills in the credentials whenever the form shows up (also after a
+    Cloudflare interstitial), submits the form once on its own when the captcha
+    is solved, and pings the owner if that is not enough.
+    """
+    clock = clock or asyncio.get_running_loop().time
+    started = clock()
+    auto_submitted = False
+    notified = False
+
+    while True:
+        cookies = await read_cookies()
+        if _matching(cookies, success_cookie_names):
+            return cookies
+
+        elapsed = clock() - started
+        if elapsed >= timeout_seconds:
+            raise BrowserLoginError(
+                f"{tracker_title}: captcha was not solved within {int(timeout_seconds)} s"
+            )
+
+        await _fill_credentials(page, credential_fields)
+        if not auto_submitted:
+            try:
+                state = await page.evaluate(_SUBMIT_WHEN_READY_JS)
+            except Exception:
+                state = "navigating"
+            # Submit at most once: a rejected login re-renders the form, and
+            # looping on it could lock the account.
+            auto_submitted = state == "submitted"
+
+        if not notified and elapsed >= _SILENT_GRACE_SECONDS:
+            notified = True
+            minutes = max(1, int(timeout_seconds // 60))
+            link = novnc_url or "(NOVNC_PUBLIC_URL не задан)"
+            await _notify(
+                f"🔐 {tracker_title} просит капчу.\n\n"
+                f"Открой {link}\n"
+                "и пройди проверку: логин и пароль уже введены, форма отправится сама "
+                "(или нажми «Вход»).\n\n"
+                f"Жду {minutes} мин, потом продолжу."
+            )
+
+        await sleep(_POLL_INTERVAL_SECONDS)
+
+
+async def login_in_browser(
+    *,
+    settings: BrowserLoginSettings,
+    session: TrackerSession,
+    tracker_title: str,
+    base_url: str,
+    login_url: str,
+    credential_fields: dict[str, str],
+    success_cookie_names: tuple[str, ...],
+    fresh: bool = False,
+) -> dict[str, str]:
+    """Log in through the sidecar browser and copy its cookies into ``session``.
+
+    With ``fresh`` the tracker's cookies are wiped from the browser first, for
+    when the bot found that the stored ones no longer work.
+    """
+    from playwright.async_api import async_playwright
+
+    logger = get_provider_logger("browser_login").bind(tracker=tracker_title)
+    host = urlsplit(base_url).hostname or ""
+
+    try:
+        endpoint = await resolve_cdp_endpoint(settings.cdp_url)
+    except OSError as exc:
+        raise BrowserLoginError(f"Browser sidecar is unreachable: {exc}") from exc
+
+    async with async_playwright() as playwright:
+        try:
+            browser = await playwright.chromium.connect_over_cdp(endpoint, timeout=15_000)
+        except Exception as exc:
+            raise BrowserLoginError(f"Cannot connect to the browser sidecar: {exc}") from exc
+
+        try:
+            context = browser.contexts[0] if browser.contexts else await browser.new_context()
+
+            async def read_cookies() -> list[dict]:
+                return list(await context.cookies(base_url))
+
+            if fresh:
+                await context.clear_cookies(domain=host)
+                await context.clear_cookies(domain=f".{host}")
+            else:
+                stored = await read_cookies()
+                if _matching(stored, success_cookie_names):
+                    logger.info("Reusing tracker cookies from the browser profile")
+                    return _adopt(session, stored, await _user_agent(browser))
+
+            page = await context.new_page()
+            try:
+                await page.goto(login_url, wait_until="domcontentloaded", timeout=30_000)
+            except Exception as exc:
+                # A Cloudflare interstitial may keep the page "loading"; the
+                # owner can still deal with it over noVNC.
+                logger.warning("Login page did not settle", error_message=str(exc))
+            await page.bring_to_front()
+
+            try:
+                cookies = await wait_for_login(
+                    page=page,
+                    read_cookies=read_cookies,
+                    credential_fields=credential_fields,
+                    success_cookie_names=success_cookie_names,
+                    tracker_title=tracker_title,
+                    novnc_url=settings.novnc_url,
+                    timeout_seconds=settings.timeout_seconds,
+                )
+                user_agent = await page.evaluate("navigator.userAgent")
+            finally:
+                try:
+                    await page.close()
+                except Exception:
+                    logger.debug("Login tab was already closed")
+
+            logger.info("Browser login succeeded")
+            return _adopt(session, cookies, user_agent)
+        finally:
+            # For a CDP connection this only disconnects; Chromium keeps running.
+            await browser.close()
+
+
+async def _user_agent(browser: object) -> str | None:
+    try:
+        session = await browser.new_browser_cdp_session()
+        info = await session.send("Browser.getVersion")
+        await session.detach()
+    except Exception:
+        return None
+    return info.get("userAgent")

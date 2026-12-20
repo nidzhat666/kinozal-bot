@@ -26,7 +26,7 @@ def _stub_authenticate(
     """Replace module-level ``_authenticate`` with ``handler``; return a call counter."""
     calls = [0]
 
-    async def fake(_credentials):
+    async def fake(_credentials, **_kwargs):
         calls[0] += 1
         return await handler()
 

@@ -1,9 +1,10 @@
 name: Deploy to VDS Server
 
+# Legacy: the homeserver runs the GHCR image through the homeserver-stacks GitOps
+# stack (~/stacks/kinozal-bot). This job shares its compose project name, so it
+# no longer runs on push.
 on:
-  push:
-    branches:
-      - master
+  workflow_dispatch:
 
 jobs:
   deploy:

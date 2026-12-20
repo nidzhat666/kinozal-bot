@@ -54,7 +54,24 @@ Open `.env` and fill in the required variables:
 | `TMDB_API_TOKEN` | TMDB API token | yes |
 | `KINOZAL_USERNAME` / `KINOZAL_PASSWORD` | Kinozal credentials | if `USE_KINOZAL=1` |
 | `RUTRACKER_USERNAME` / `RUTRACKER_PASSWORD` | Rutracker credentials | if `USE_RUTRACKER=1` |
+| `BROWSER_CDP_URL` | DevTools URL of the `browser` sidecar, e.g. `http://browser:9223` | yes, for tracker login |
+| `NOVNC_PUBLIC_URL` | noVNC link sent to you when a captcha must be solved | yes |
+| `VNC_PASSWORD` | Password of the noVNC session (read by the `browser` container) | yes |
+| `LOGIN_NOTIFY_CHAT_ID` | Telegram chat that gets the noVNC link | yes |
+| `BROWSER_LOGIN_TIMEOUT_SECONDS` | How long the bot waits for you to solve it (default 600) | no |
 | `PLEX_URL` / `PLEX_TOKEN` | Plex for library refresh | no |
+
+#### Captcha on tracker login
+
+Kinozal and RuTracker show a captcha on login. The bot logs in through Chromium in
+the `browser` container: it fills in the credentials and, if the tracker asks for a
+captcha, sends a noVNC link to `LOGIN_NOTIFY_CHAT_ID`. Open it, solve the captcha
+(the form submits itself), and the bot picks up the cookies and continues the
+download. The browser profile is kept in the `browser-profile` volume, so later
+logins usually need nothing from you.
+
+Publish port `6080` of the `browser` container (noVNC) through nginx or a VPN.
+Never publish port `9223`: DevTools has no authentication.
 
 ### 3. Run locally
 

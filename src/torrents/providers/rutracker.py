@@ -19,7 +19,10 @@ from models.movie_detail_service_types import (
     MovieSearchResult,
 )
 from services.exceptions import RutrackerApiError
+from torrents.auth_cache import CachedAuth
+from torrents.browser_login import BrowserLoginError, configured_settings, login_in_browser
 from torrents.interfaces import DownloadResult, TorrentProviderProtocol
+from torrents.session import TrackerSession
 from utilities.logger_utils import get_provider_logger
 from utilities.query_builders import build_flat_queries
 
@@ -32,17 +35,12 @@ _MAX_RETRIES = 2
 _RETRY_BACKOFF_SECONDS = (0.5, 1.5)
 _AUTH_TTL_SECONDS = 30 * 60
 _AUTH_FAILURE_COOLDOWN = 60
-_LOGIN_TOKEN = "%E2%F5%EE%E4"
 _DEFAULT_HTTP_TIMEOUT = 4.0
 _DETAIL_HTTP_TIMEOUT = 8.0
 
 
 def get_url(path: str = "") -> str:
     return f"https://{RUTRACKER_URL}{path}"
-
-
-class _TransientApiError(RutrackerApiError):
-    """Marker for 5xx / transport errors so the retry loop can target them."""
 
 
 def _backoff_delay(attempt: int) -> float:
@@ -75,6 +73,7 @@ async def _request_with_retry(
     params: dict | None = None,
     data: dict | None = None,
     timeout: float = _DEFAULT_HTTP_TIMEOUT,
+    session: TrackerSession | None = None,
 ) -> httpx.Response:
     """Execute an HTTP request, retrying on 5xx and transient transport errors.
 
@@ -88,8 +87,13 @@ async def _request_with_retry(
         start_time = perf_counter()
 
         try:
-            async with _make_client(cookies, timeout) as client:
-                response = await client.request(method, url, params=params, data=data)
+            if session is not None:
+                response = await session.request(
+                    method, url, params=params, data=data, timeout=timeout
+                )
+            else:
+                async with _make_client(cookies, timeout) as client:
+                    response = await client.request(method, url, params=params, data=data)
         except httpx.HTTPError as exc:
             duration_ms = int((perf_counter() - start_time) * 1000)
             transient = _is_transient_http_error(exc)
@@ -177,90 +181,55 @@ async def _request_with_retry(
     raise RutrackerApiError(f"HTTP error while requesting {url}: retries exhausted")
 
 
-async def _authenticate_once(credentials: dict[str, str]) -> dict[str, str]:
-    """Perform one login attempt; raises ``_TransientApiError`` on retryable failures."""
+async def _authenticate(
+    credentials: dict[str, str],
+    *,
+    session: TrackerSession,
+    fresh: bool = False,
+) -> dict[str, str]:
+    """Log in through the noVNC browser sidecar and return the session cookies."""
     started_at = perf_counter()
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="auth_start")
-    logger.info("Authentication started")
+    logger.info("Authentication started", fresh=fresh)
 
-    url = get_url("/forum/login.php")
-    data = {
-        "login_username": credentials.get("username"),
-        "login_password": credentials.get("password"),
-        "login": _LOGIN_TOKEN,
-    }
+    username = credentials.get("username")
+    password = credentials.get("password")
+    if not username or not password:
+        raise RutrackerApiError("Rutracker login requires username and password credentials.")
 
-    http_start = perf_counter()
+    settings = configured_settings()
+    if settings is None:
+        raise RutrackerApiError(
+            "Rutracker login needs the browser sidecar: BROWSER_CDP_URL is not set."
+        )
+
     try:
-        async with httpx.AsyncClient(timeout=_DEFAULT_HTTP_TIMEOUT) as client:
-            response = await client.post(url, data=data)
-    except httpx.HTTPError as exc:
-        http_duration_ms = int((perf_counter() - http_start) * 1000)
-        error_message = f"HTTP client error during Rutracker authentication: {exc}"
-        logger.bind(operation="http_error").error(
-            "HTTP error",
-            method="POST",
-            url=url,
+        cookies = await login_in_browser(
+            settings=settings,
+            session=session,
+            tracker_title="Rutracker",
+            base_url=get_url(),
+            login_url=get_url("/forum/login.php"),
+            credential_fields={"login_username": username, "login_password": password},
+            success_cookie_names=("bb_session",),
+            fresh=fresh,
+        )
+    except BrowserLoginError as exc:
+        error_message = f"Failed to authenticate on Rutracker: {exc}"
+        logger.bind(operation="auth_failed").error(
+            "Authentication failed",
             error_type=type(exc).__name__,
             error_message=error_message,
-            duration_ms=http_duration_ms,
-            exc_info=True,
         )
-        if _is_transient_http_error(exc):
-            raise _TransientApiError(error_message) from exc
         raise RutrackerApiError(error_message) from exc
-
-    http_duration_ms = int((perf_counter() - http_start) * 1000)
-    logger.bind(operation="http_request").info(
-        "HTTP request",
-        method="POST",
-        url=url,
-        status_code=response.status_code,
-        duration_ms=http_duration_ms,
-    )
-
-    if _is_transient_status(response.status_code):
-        message = f"Failed to authenticate: HTTP {response.status_code}"
-        logger.bind(operation="http_error").error(
-            "HTTP error",
-            method="POST",
-            url=url,
-            error_type="HTTPError",
-            error_message=message,
-            status_code=response.status_code,
-        )
-        raise _TransientApiError(message)
-
-    if response.status_code != 302:
-        logger.bind(operation="http_error").error(
-            "HTTP error",
-            method="POST",
-            url=url,
-            error_type="HTTPError",
-            error_message="Failed to authenticate",
-            status_code=response.status_code,
-        )
-        raise RutrackerApiError("Failed to authenticate")
-
-    bb_session = response.cookies.get("bb_session")
-    if not bb_session:
-        raise RutrackerApiError("Failed to authenticate: bb_session cookie missing")
 
     duration_ms = int((perf_counter() - started_at) * 1000)
     logger.bind(operation="auth_success").info("Authentication success", duration_ms=duration_ms)
-    return {"bb_session": bb_session}
+    return cookies
 
 
-async def _authenticate(credentials: dict[str, str]) -> dict[str, str]:
-    """Authenticate, retrying on transient 5xx / network errors."""
-    for attempt in range(_MAX_RETRIES + 1):
-        try:
-            return await _authenticate_once(credentials)
-        except _TransientApiError:
-            if attempt >= _MAX_RETRIES:
-                raise
-            await asyncio.sleep(_backoff_delay(attempt))
-    raise RutrackerApiError("Authentication failed: retries exhausted")
+class _SessionExpiredError(RutrackerApiError):
+    """Rutracker answered a download with a page instead of a torrent file."""
 
 
 @dataclass(slots=True)
@@ -277,7 +246,7 @@ async def _search_movies(
     *,
     requested_item: str | None = None,
     requested_type: str | None = None,
-    cookies: dict[str, str] | None = None,
+    session: TrackerSession | None = None,
 ) -> list[MovieSearchResult]:
     """Search for torrents on Rutracker."""
     started_at = perf_counter()
@@ -289,7 +258,7 @@ async def _search_movies(
         requested_type=requested_type,
     )
 
-    raw_items = await _fetch_search_items(query, cookies)
+    raw_items = await _fetch_search_items(query, session)
     if not raw_items:
         duration_ms = int((perf_counter() - started_at) * 1000)
         logger = logger.bind(operation="search_no_results")
@@ -339,32 +308,32 @@ async def _search_movies(
 
 
 async def _fetch_search_items(
-    query: str, cookies: dict[str, str] | None = None
+    query: str, session: TrackerSession | None = None
 ) -> list[_RawSearchItem]:
     """Fetch search results from Rutracker."""
-    html = await _get_search_text(query, cookies)
+    html = await _get_search_text(query, session)
     return _parse_search_results(html)
 
 
-async def _get_search_text(query: str, cookies: dict[str, str] | None = None) -> str:
+async def _get_search_text(query: str, session: TrackerSession | None = None) -> str:
     """Fetch the Rutracker search page HTML, retrying on transient 5xx."""
     url = get_url("/forum/tracker.php")
     params = {"nm": query}
     data = {"f[]": "-1", "o": "10", "s": "2", "pn": "", "nm": query}
-    response = await _request_with_retry("POST", url, cookies=cookies, params=params, data=data)
+    response = await _request_with_retry("POST", url, session=session, params=params, data=data)
     return response.text
 
 
-async def _fetch_torrent_page(movie_id: int | str, cookies: dict[str, str] | None = None) -> str:
+async def _fetch_torrent_page(movie_id: int | str, session: TrackerSession | None = None) -> str:
     """Fetch a Rutracker viewtopic page, retrying on transient errors."""
     url = get_url(f"/forum/viewtopic.php?t={movie_id}")
-    response = await _request_with_retry("GET", url, cookies=cookies, timeout=_DETAIL_HTTP_TIMEOUT)
+    response = await _request_with_retry("GET", url, session=session, timeout=_DETAIL_HTTP_TIMEOUT)
     return response.text
 
 
 async def _download_movie(
     movie_id: int | str,
-    cookies: dict[str, str] | None = None,
+    session: TrackerSession | None = None,
 ) -> DownloadResult:
     """Download a torrent file from Rutracker, retrying on transient errors."""
     started_at = perf_counter()
@@ -372,7 +341,7 @@ async def _download_movie(
     logger.info("Download started", movie_id=str(movie_id))
 
     url = get_url(f"/forum/dl.php?t={movie_id}")
-    response = await _request_with_retry("GET", url, cookies=cookies)
+    response = await _request_with_retry("GET", url, session=session)
 
     content_type = response.headers.get("content-type", "").lower()
     if "text/html" in content_type:
@@ -387,7 +356,7 @@ async def _download_movie(
             error_type="DownloadError",
             error_message=error_message,
         )
-        raise RutrackerApiError(error_message)
+        raise _SessionExpiredError(error_message)
 
     payload = response.content
     if not payload or len(payload) < 10:
@@ -755,9 +724,14 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
 
     def __init__(self, *, credentials: dict[str, str] | None = None) -> None:
         self._credentials = credentials or {}
-        self._cached_cookies: dict[str, str] = {}
-        self._cookies_valid_until: float = 0.0
-        self._auth_lock = asyncio.Lock()
+        self._session = TrackerSession()
+        self._fresh_login = False
+        self._auth = CachedAuth(
+            self._login,
+            ttl=_AUTH_TTL_SECONDS,
+            failure_cooldown=_AUTH_FAILURE_COOLDOWN,
+            fallback_on_failure=True,
+        )
 
     @property
     def base_url(self) -> str:
@@ -768,38 +742,30 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
         """Get the full URL to the torrent page on Rutracker."""
         return f"{self.base_url}/forum/viewtopic.php?t={movie_id}"
 
-    async def _get_cookies(self) -> dict[str, str]:
-        """Return cached auth cookies, refreshing under a lock when stale.
+    async def _login(self) -> dict[str, str]:
+        cookies = await _authenticate(
+            self._credentials,
+            session=self._session,
+            fresh=self._fresh_login,
+        )
+        self._fresh_login = False
+        return cookies
 
-        On auth failure we cache an empty dict for ``_AUTH_FAILURE_COOLDOWN``
-        seconds so concurrent searches don't each fire their own retry storm.
+    async def _get_cookies(self) -> dict[str, str]:
+        """Return cached auth cookies, logging in at most once per TTL.
+
+        On failure the session falls back to guest access for a cool-down so
+        requests do not each trigger another paid captcha solve.
         """
         if not self._credentials:
             return {}
+        return await self._auth.get()
 
-        loop = asyncio.get_running_loop()
-        if loop.time() < self._cookies_valid_until:
-            return self._cached_cookies
-
-        async with self._auth_lock:
-            if loop.time() < self._cookies_valid_until:
-                return self._cached_cookies
-
-            try:
-                cookies = await _authenticate(self._credentials)
-            except Exception as exc:
-                get_provider_logger(PROVIDER_NAME).bind(operation="auth_failed").warning(
-                    "Authentication failed, using guest access",
-                    error_type=type(exc).__name__,
-                    error_message=str(exc),
-                )
-                self._cached_cookies = {}
-                self._cookies_valid_until = loop.time() + _AUTH_FAILURE_COOLDOWN
-                return {}
-
-            self._cached_cookies = cookies
-            self._cookies_valid_until = loop.time() + _AUTH_TTL_SECONDS
-            return cookies
+    def _get_cookies_nowait(self) -> dict[str, str]:
+        """Like ``_get_cookies`` but never waits for a (possibly manual) login."""
+        if not self._credentials:
+            return {}
+        return self._auth.get_nowait()
 
     async def search(
         self,
@@ -809,12 +775,12 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
         requested_type: str | None = None,
     ) -> list[MovieSearchResult]:
         """Search for torrents on Rutracker."""
-        cookies = await self._get_cookies()
+        self._get_cookies_nowait()
         return await _search_movies(
             query,
             requested_item=requested_item,
             requested_type=requested_type,
-            cookies=cookies,
+            session=self._session,
         )
 
     def build_queries(
@@ -840,8 +806,8 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
         logger.debug("Fetching movie details", movie_id=str(movie_id))
 
         try:
-            cookies = await self._get_cookies()
-            html = await _fetch_torrent_page(movie_id, cookies)
+            self._get_cookies_nowait()
+            html = await _fetch_torrent_page(movie_id, self._session)
             soup = BeautifulSoup(html, "html.parser")
             post_body_html = _extract_post_body_html(soup)
 
@@ -889,4 +855,12 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
     async def download_movie(self, movie_id: int | str) -> DownloadResult:
         """Download torrent file from Rutracker."""
         cookies = await self._get_cookies()
-        return await _download_movie(movie_id, cookies)
+        try:
+            return await _download_movie(movie_id, self._session)
+        except _SessionExpiredError:
+            if not cookies:
+                raise  # Never logged in (or login failed): do not ask again right away.
+            self._fresh_login = True
+            self._auth.invalidate()
+            await self._get_cookies()
+            return await _download_movie(movie_id, self._session)

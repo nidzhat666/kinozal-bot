@@ -16,6 +16,13 @@ RUTRACKER_CREDENTIALS = {
 KINOZAL_URL = "kinozal.guru"
 RUTRACKER_URL = "rutracker.org"
 
+# Tracker login goes through the Chromium of the `browser` sidecar. When a
+# captcha shows up, a noVNC link is sent to LOGIN_NOTIFY_CHAT_ID to solve it.
+BROWSER_CDP_URL = os.getenv("BROWSER_CDP_URL")
+NOVNC_PUBLIC_URL = os.getenv("NOVNC_PUBLIC_URL")
+BROWSER_LOGIN_TIMEOUT_SECONDS = float(os.getenv("BROWSER_LOGIN_TIMEOUT_SECONDS", "600"))
+LOGIN_NOTIFY_CHAT_ID = os.getenv("LOGIN_NOTIFY_CHAT_ID")
+
 QBT_CREDENTIALS = {"username": os.getenv("QBT_USERNAME"), "password": os.getenv("QBT_PASSWORD")}
 QBT_HOST = os.getenv("QBT_HOST")
 QBT_PORT = os.getenv("QBT_PORT")
