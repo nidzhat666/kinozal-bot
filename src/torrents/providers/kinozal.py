@@ -33,10 +33,21 @@ PROVIDER_NAME = "kinozal"
 
 _AUTH_TTL_SECONDS = 30 * 60
 _AUTH_FAILURE_COOLDOWN = 60
+_CHALLENGE_MESSAGE = (
+    "Kinozal is behind a Cloudflare check: a noVNC link was sent to Telegram, "
+    "solve it and repeat the request."
+)
 
 
 class _SessionExpiredError(KinozalApiError):
-    """Kinozal answered a download with a page: the login cookies stopped working."""
+    """Kinozal answered with a page instead of data: login or Cloudflare cookies expired."""
+
+
+def _is_cloudflare_challenge(response: httpx.Response) -> bool:
+    if response.status_code not in (403, 503):
+        return False
+    text = response.text
+    return "Just a moment" in text or "cf-chl" in text
 
 
 @dataclass(slots=True)
@@ -169,6 +180,10 @@ async def _get_text(
             status_code=response.status_code,
             duration_ms=duration_ms,
         )
+        if _is_cloudflare_challenge(response):
+            raise _SessionExpiredError(
+                f"Kinozal request to {response.url} hit the Cloudflare check."
+            )
         if response.status_code != 200:
             error_type = "HTTPError"
             error_message = (
@@ -394,6 +409,8 @@ async def _download_movie(
             status_code=response.status_code,
             duration_ms=http_duration_ms,
         )
+        if _is_cloudflare_challenge(response):
+            raise _SessionExpiredError(f"Downloading {movie_id} hit the Cloudflare check.")
         if response.status_code != 200:
             error_type = "HTTPError"
             error_message = f"Failed to download movie {movie_id}: HTTP {response.status_code}."
@@ -561,12 +578,24 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
         requested_item: str | None = None,
         requested_type: str | None = None,
     ) -> list[MovieSearchResult]:
-        return await _search_movies(
-            query,
-            requested_item=requested_item,
-            requested_type=requested_type,
-            session=self._session,
-        )
+        try:
+            return await _search_movies(
+                query,
+                requested_item=requested_item,
+                requested_type=requested_type,
+                session=self._session,
+            )
+        except _SessionExpiredError as exc:
+            self._start_relogin()
+            raise KinozalApiError(_CHALLENGE_MESSAGE) from exc
+
+    def _start_relogin(self) -> None:
+        """Wipe the cookies and log in again in the background (sends the noVNC link)."""
+        if not self._credentials.get("username") or not self._credentials.get("password"):
+            return
+        self._fresh_login = True
+        self._auth.invalidate()
+        self._auth.get_nowait()
 
     def build_queries(
         self,
@@ -586,7 +615,11 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
         )
 
     async def get_movie_detail(self, movie_id: int | str) -> MovieDetails:
-        return await _fetch_movie_details(movie_id, session=self._session)
+        try:
+            return await _fetch_movie_details(movie_id, session=self._session)
+        except _SessionExpiredError as exc:
+            self._start_relogin()
+            raise KinozalApiError(_CHALLENGE_MESSAGE) from exc
 
     async def download_movie(self, movie_id: int | str) -> DownloadResult:
         await self._get_cookies()

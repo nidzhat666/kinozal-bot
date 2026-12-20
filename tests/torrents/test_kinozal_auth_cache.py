@@ -57,3 +57,29 @@ async def test_failure_is_reraised_without_retrying_during_cooldown(monkeypatch,
         await provider._get_cookies()
 
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_challenge_on_search_starts_fresh_login(monkeypatch, credentials):
+    import httpx
+
+    from torrents.session import TrackerSession
+
+    logins: list[bool] = []
+
+    async def login(_credentials, *, session, fresh=False):
+        logins.append(fresh)
+        return {"uid": "1", "pass": "x"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="<title>Just a moment...</title>")
+
+    monkeypatch.setattr(kz_module, "_authenticate", login)
+    provider = KinozalTorrentProvider(credentials=credentials)
+    provider._session = TrackerSession(transport=httpx.MockTransport(handler))
+
+    with pytest.raises(KinozalApiError, match="Cloudflare"):
+        await provider.search("matrix")
+    await asyncio.sleep(0.01)
+
+    assert logins == [True]

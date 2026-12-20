@@ -72,8 +72,9 @@ class CachedAuth:
     def get_nowait(self) -> dict[str, str]:
         """Return what is cached now; start a login in the background if needed.
 
-        For requests that work as a guest (search) and must not wait minutes
-        for someone to solve a captcha. Only valid with ``fallback_on_failure``.
+        For requests that must not wait minutes for someone to solve a captcha
+        (search). A failed background login is swallowed; callers that need the
+        error use ``get``.
         """
         loop = asyncio.get_running_loop()
         if loop.time() < self._valid_until:
