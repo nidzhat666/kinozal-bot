@@ -24,3 +24,7 @@ TORRENT_STATUS_QUEUED = "queued"
 TORRENT_STATUS_DOWNLOADING = "downloading"
 TORRENT_STATUS_PAUSED = "paused"
 TORRENT_STATUS_SEEDING = "seeding"
+
+# Plex library marks in search results
+PLEX_HAVE_MARK = "✅"
+PLEX_PARTIAL_MARK = "🟡"

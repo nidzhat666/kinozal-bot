@@ -171,6 +171,7 @@ class TmdbService(SearchProvider):
             SeasonDetails(
                 season_number=s.season_number,
                 year=s.air_date.year if s.air_date else None,
+                air_date=s.air_date,
                 episodes_count=s.episode_count,
             )
             for s in details.seasons

@@ -20,6 +20,13 @@ from services.exceptions import NoResultsFoundError, TmdbApiError
 from services.search_integrations.registry import get_search_provider
 from utilities.handlers_utils import redis_callback_get, redis_callback_save
 from utilities.logger_utils import get_logger
+from utilities.plex_marks import (
+    get_library,
+    season_label,
+    status_mark,
+    statuses_for,
+    tmdb_id_of,
+)
 from utilities.torrent_search_utils import format_torrent_search_results
 
 logger = get_logger(__name__)
@@ -37,8 +44,18 @@ async def show_media_results(
     if not movies:
         raise NoResultsFoundError(f"Search returned no results for '{query}'.")
 
+    movies = movies[:10]
+    try:
+        plex_statuses = await statuses_for(movies)
+    except Exception as exc:
+        # Marks are a nicety: search must work without Plex.
+        op_logger.warning(
+            "Plex marks skipped", error_type=type(exc).__name__, error_message=str(exc)
+        )
+        plex_statuses = {}
+
     buttons: list[list[InlineKeyboardButton]] = []
-    for movie in movies[:10]:
+    for movie in movies:
         if not movie.title:
             continue
         requested_item = movie.title or movie.original_title
@@ -55,6 +72,8 @@ async def show_media_results(
         )
         media_type_label = "Сериал" if movie.is_series else "Фильм"
         caption = f"{media_type_label}: {movie.title} ({movie.year})" if movie.year else movie.title
+        if mark := status_mark(plex_statuses.get(movie.provider_id)):
+            caption = f"{mark} {caption}"
         buttons.append([InlineKeyboardButton(text=caption, callback_data=callback_key)])
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -77,6 +96,8 @@ async def show_season_choices(
     search_context = original_query or requested_item or movie_details.title
 
     season_year_map = {s.season_number: s.year for s in movie_details.seasons}
+    season_episodes_map = {s.season_number: s.episodes_count for s in movie_details.seasons}
+    plex_seasons = await _plex_seasons_of(movie_details)
 
     pack_callback_key = redis_callback_save(
         {
@@ -89,15 +110,13 @@ async def show_season_choices(
             "requested_type": requested_type,
         }
     )
-    buttons.append(
-        [InlineKeyboardButton(text="Весь пак сезонов", callback_data=pack_callback_key)]
-    )
+    buttons.append([InlineKeyboardButton(text="Весь пак сезонов", callback_data=pack_callback_key)])
 
     for season in seasons:
         season_year = season_year_map.get(season)
-        button_label = f"Сезон {season}"
-        if season_year:
-            button_label += f" ({season_year})"
+        button_label = season_label(
+            season, season_year, plex_seasons, season_episodes_map.get(season)
+        )
 
         callback_key = redis_callback_save(
             {
@@ -139,6 +158,17 @@ async def show_season_choices(
         "\n".join(filter(None, text_parts)),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
+
+
+async def _plex_seasons_of(movie_details: MediaDetails) -> dict[int, int] | None:
+    if (tmdb_id := tmdb_id_of(movie_details)) is None:
+        return None
+    try:
+        library = await get_library()
+    except Exception as exc:
+        logger.warning("Plex marks skipped", error_type=type(exc).__name__)
+        return None
+    return library.show_seasons(tmdb_id)
 
 
 async def get_details_from_callback(

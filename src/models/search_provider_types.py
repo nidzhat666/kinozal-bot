@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date  # noqa: TC003 (pydantic needs it at runtime)
 from enum import StrEnum
 
 from pydantic import BaseModel, Field
@@ -22,6 +23,7 @@ class MediaItem(BaseModel):
 class SeasonDetails(BaseModel):
     season_number: int
     year: int | None = None
+    air_date: date | None = None
     episodes_count: int | None = None
 
 
