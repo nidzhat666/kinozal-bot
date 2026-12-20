@@ -37,7 +37,9 @@ PROVIDER_NAME = "rutracker"
 
 _MAX_RETRIES = 2
 _RETRY_BACKOFF_SECONDS = (0.5, 1.5)
-_AUTH_TTL_SECONDS = 30 * 60
+# Stale cookies are caught by the Cloudflare/HTML checks; a timed re-login
+# would only start Chromium for nothing.
+_AUTH_TTL_SECONDS = 24 * 60 * 60
 _AUTH_FAILURE_COOLDOWN = 60
 _LOGIN_FAILED_MESSAGE = "Rutracker: could not log in (captcha not solved in time?)"
 _DEFAULT_HTTP_TIMEOUT = 4.0
@@ -197,7 +199,7 @@ async def _authenticate(
     session: TrackerSession,
     fresh: bool = False,
 ) -> dict[str, str]:
-    """Log in through the noVNC browser sidecar and return the session cookies."""
+    """Log in through the on-demand browser (noVNC for captchas); return the cookies."""
     started_at = perf_counter()
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="auth_start")
     logger.info("Authentication started", fresh=fresh)
@@ -210,7 +212,7 @@ async def _authenticate(
     settings = configured_settings()
     if settings is None:
         raise RutrackerApiError(
-            "Rutracker login needs the browser sidecar: BROWSER_CDP_URL is not set."
+            "Rutracker login needs Chromium in the image (BROWSER_EXECUTABLE not found)."
         )
 
     try:

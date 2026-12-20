@@ -16,9 +16,12 @@ RUTRACKER_CREDENTIALS = {
 KINOZAL_URL = "kinozal.guru"
 RUTRACKER_URL = "rutracker.org"
 
-# Tracker login goes through the Chromium of the `browser` sidecar. When a
+# Tracker login goes through a Chromium the bot starts on demand. When a
 # captcha shows up, a noVNC link is sent to LOGIN_NOTIFY_CHAT_ID to solve it.
-BROWSER_CDP_URL = os.getenv("BROWSER_CDP_URL")
+# Chromium runs only during a login; its profile (cookies) persists here.
+BROWSER_EXECUTABLE = os.getenv("BROWSER_EXECUTABLE", "chromium")
+BROWSER_PROFILE_DIR = os.getenv("BROWSER_PROFILE_DIR", "/data/profile")
+VNC_PASSWORD = os.getenv("VNC_PASSWORD")
 NOVNC_PUBLIC_URL = os.getenv("NOVNC_PUBLIC_URL")
 BROWSER_LOGIN_TIMEOUT_SECONDS = float(os.getenv("BROWSER_LOGIN_TIMEOUT_SECONDS", "600"))
 LOGIN_NOTIFY_CHAT_ID = os.getenv("LOGIN_NOTIFY_CHAT_ID")

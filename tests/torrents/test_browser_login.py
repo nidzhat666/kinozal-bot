@@ -8,7 +8,7 @@ import pytest
 
 from torrents import browser_login
 from torrents.auth_cache import CachedAuth
-from torrents.browser_login import BrowserLoginError, resolve_cdp_endpoint, wait_for_login
+from torrents.browser_login import BrowserLoginError, wait_for_login
 
 
 class FakeField:
@@ -133,14 +133,6 @@ async def test_timeout_raises(notices):
 
 
 @pytest.mark.asyncio
-async def test_resolve_cdp_endpoint_replaces_host_with_ip():
-    assert await resolve_cdp_endpoint("http://localhost:9223") == "http://localhost:9223"
-    assert await resolve_cdp_endpoint("http://10.0.0.5:9223") == "http://10.0.0.5:9223"
-    resolved = await resolve_cdp_endpoint("http://localhost.:9223")
-    assert resolved.startswith("http://127.")
-
-
-@pytest.mark.asyncio
 async def test_get_nowait_returns_guest_and_logs_in_once_in_background():
     calls = 0
     release = asyncio.Event()
@@ -190,7 +182,7 @@ async def test_browser_logins_run_one_at_a_time(monkeypatch):
         return {}
 
     monkeypatch.setattr(browser_login, "_login_in_browser", fake_login)
-    settings = browser_login.BrowserLoginSettings(cdp_url="x", novnc_url=None, timeout_seconds=1)
+    settings = browser_login.BrowserLoginSettings(profile_dir="/tmp/x", novnc_url=None, timeout_seconds=1)
     kwargs = {
         "settings": settings,
         "session": None,

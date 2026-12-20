@@ -4,28 +4,10 @@ services:
     restart: always
     command: redis-server --save 20 1 --loglevel warning
 
-  # Chromium shown over noVNC: the bot logs in to the trackers here and sends a
-  # link when a captcha has to be solved by hand.
-  browser:
-    container_name: kinozal_browser
-    build: ./browser
-    restart: always
-    shm_size: 1gb
-    environment:
-      - VNC_PASSWORD=${VNC_PASSWORD}
-    volumes:
-      - browser-profile:/data
-    # noVNC is on port 6080: publish it through nginx (nginx-network) or a VPN.
-    # Port 9223 (DevTools) must stay internal: it is unauthenticated.
-    networks:
-      - nginx
-      - default
-
   bot:
     container_name: kinozal_bot
     depends_on:
       - cache
-      - browser
     build: .
     restart: always
     command:
@@ -47,6 +29,10 @@ services:
       - INFISICAL_TOKEN=${INFISICAL_TOKEN}
     env_file:
       - .env
+    # Browser profile (tracker cookies). Chromium runs only during a login;
+    # its noVNC viewer listens on 6080 only while a captcha waits for you.
+    volumes:
+      - browser-profile:/data
     stdin_open: true # docker run -i
     networks:
       - nginx

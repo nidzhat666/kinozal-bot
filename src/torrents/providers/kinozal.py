@@ -35,7 +35,9 @@ T = TypeVar("T")
 
 PROVIDER_NAME = "kinozal"
 
-_AUTH_TTL_SECONDS = 30 * 60
+# Stale cookies are caught by the Cloudflare/HTML checks; a timed re-login
+# would only start Chromium for nothing.
+_AUTH_TTL_SECONDS = 24 * 60 * 60
 _AUTH_FAILURE_COOLDOWN = 60
 _LOGIN_FAILED_MESSAGE = "Kinozal: could not log in (captcha not solved in time?)"
 
@@ -492,7 +494,7 @@ async def _authenticate(
     session: TrackerSession,
     fresh: bool = False,
 ) -> dict[str, str]:
-    """Log in through the noVNC browser sidecar and return the session cookies."""
+    """Log in through the on-demand browser (noVNC for captchas); return the cookies."""
     started_at = perf_counter()
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="auth_start")
     logger.info("Authentication started", fresh=fresh)
@@ -505,7 +507,7 @@ async def _authenticate(
     settings = configured_settings()
     if settings is None:
         raise KinozalApiError(
-            "Kinozal login needs the browser sidecar: BROWSER_CDP_URL is not set."
+            "Kinozal login needs Chromium in the image (BROWSER_EXECUTABLE not found)."
         )
 
     try:

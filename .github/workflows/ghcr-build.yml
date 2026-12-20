@@ -49,24 +49,3 @@ jobs:
           cache-to: type=gha,mode=max
           platforms: linux/amd64
 
-      # Chromium + noVNC sidecar used for tracker login (browser/).
-      - name: Extract metadata (browser)
-        id: meta-browser
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-browser
-          tags: |
-            type=ref,event=branch
-            type=sha,prefix=sha-,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Build and push (browser)
-        uses: docker/build-push-action@v5
-        with:
-          context: ./browser
-          push: true
-          tags: ${{ steps.meta-browser.outputs.tags }}
-          labels: ${{ steps.meta-browser.outputs.labels }}
-          cache-from: type=gha,scope=browser
-          cache-to: type=gha,mode=max,scope=browser
-          platforms: linux/amd64
