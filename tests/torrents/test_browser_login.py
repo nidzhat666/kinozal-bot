@@ -170,3 +170,33 @@ async def test_invalidate_forces_new_login():
     assert await auth.get() == {"bb_session": "1"}
     auth.invalidate()
     assert await auth.get() == {"bb_session": "2"}
+
+
+@pytest.mark.asyncio
+async def test_browser_logins_run_one_at_a_time(monkeypatch):
+    active = 0
+    peak = 0
+
+    async def fake_login(**_kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return {}
+
+    monkeypatch.setattr(browser_login, "_login_in_browser", fake_login)
+    settings = browser_login.BrowserLoginSettings(cdp_url="x", novnc_url=None, timeout_seconds=1)
+    kwargs = {
+        "settings": settings,
+        "session": None,
+        "base_url": "https://a",
+        "login_url": "https://a/login",
+        "credential_fields": {},
+        "success_cookie_names": ("x",),
+    }
+    await asyncio.gather(
+        browser_login.login_in_browser(tracker_title="A", **kwargs),
+        browser_login.login_in_browser(tracker_title="B", **kwargs),
+    )
+    assert peak == 1

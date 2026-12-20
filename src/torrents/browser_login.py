@@ -59,6 +59,7 @@ class _Page(Protocol):
 
 
 _notifier: Callable[[str], Awaitable[None]] | None = None
+_browser_lock = asyncio.Lock()
 
 
 def set_login_notifier(notifier: Callable[[str], Awaitable[None]] | None) -> None:
@@ -228,6 +229,32 @@ async def login_in_browser(
     With ``fresh`` the tracker's cookies are wiped from the browser first, for
     when the bot found that the stored ones no longer work.
     """
+    # One login at a time: noVNC shows a single window, so a second tracker's
+    # tab would hide behind the first. The next one starts (and pings) after.
+    async with _browser_lock:
+        return await _login_in_browser(
+            settings=settings,
+            session=session,
+            tracker_title=tracker_title,
+            base_url=base_url,
+            login_url=login_url,
+            credential_fields=credential_fields,
+            success_cookie_names=success_cookie_names,
+            fresh=fresh,
+        )
+
+
+async def _login_in_browser(
+    *,
+    settings: BrowserLoginSettings,
+    session: TrackerSession,
+    tracker_title: str,
+    base_url: str,
+    login_url: str,
+    credential_fields: dict[str, str],
+    success_cookie_names: tuple[str, ...],
+    fresh: bool,
+) -> dict[str, str]:
     from playwright.async_api import async_playwright
 
     logger = get_provider_logger("browser_login").bind(tracker=tracker_title)

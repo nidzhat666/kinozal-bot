@@ -35,6 +35,10 @@ _MAX_RETRIES = 2
 _RETRY_BACKOFF_SECONDS = (0.5, 1.5)
 _AUTH_TTL_SECONDS = 30 * 60
 _AUTH_FAILURE_COOLDOWN = 60
+_CHALLENGE_MESSAGE = (
+    "Rutracker is behind a Cloudflare check: a noVNC link was sent to Telegram, "
+    "solve it and repeat the request."
+)
 _DEFAULT_HTTP_TIMEOUT = 4.0
 _DETAIL_HTTP_TIMEOUT = 8.0
 
@@ -153,6 +157,11 @@ async def _request_with_retry(
                 duration_ms=duration_ms,
             )
             raise RutrackerApiError(error_message)
+
+        if response.status_code in (403, 503) and (
+            "Just a moment" in response.text or "cf-chl" in response.text
+        ):
+            raise _SessionExpiredError(f"Request to {url} hit the Cloudflare check")
 
         try:
             response.raise_for_status()
@@ -776,6 +785,29 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
     ) -> list[MovieSearchResult]:
         """Search for torrents on Rutracker."""
         self._get_cookies_nowait()
+        try:
+            return await self._search(
+                query, requested_item=requested_item, requested_type=requested_type
+            )
+        except _SessionExpiredError as exc:
+            self._start_relogin()
+            raise RutrackerApiError(_CHALLENGE_MESSAGE) from exc
+
+    def _start_relogin(self) -> None:
+        """Wipe the cookies and log in again in the background (sends the noVNC link)."""
+        if not self._credentials.get("username") or not self._credentials.get("password"):
+            return
+        self._fresh_login = True
+        self._auth.invalidate()
+        self._auth.get_nowait()
+
+    async def _search(
+        self,
+        query: str,
+        *,
+        requested_item: str | None,
+        requested_type: str | None,
+    ) -> list[MovieSearchResult]:
         return await _search_movies(
             query,
             requested_item=requested_item,
@@ -839,6 +871,9 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
                 torrent_details=[],
                 torrent_html_content=cleaned_html,
             )
+        except _SessionExpiredError as exc:
+            self._start_relogin()
+            raise RutrackerApiError(_CHALLENGE_MESSAGE) from exc
         except Exception as exc:
             error_type = type(exc).__name__
             error_message = f"Error fetching Rutracker movie detail for id {movie_id}: {exc}"

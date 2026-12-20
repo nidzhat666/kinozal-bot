@@ -106,3 +106,30 @@ async def test_get_cookies_returns_empty_when_no_credentials(monkeypatch):
 
     assert cookies == {}
     assert calls[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_challenge_on_search_starts_fresh_login(monkeypatch, credentials):
+    import httpx
+
+    from services.exceptions import RutrackerApiError
+    from torrents.session import TrackerSession
+
+    logins: list[bool] = []
+
+    async def login(_credentials, *, session, fresh=False):
+        logins.append(fresh)
+        return {"bb_session": "s"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="<title>Just a moment...</title>")
+
+    monkeypatch.setattr(rt_module, "_authenticate", login)
+    provider = RutrackerTorrentProvider(credentials=credentials)
+    provider._session = TrackerSession(transport=httpx.MockTransport(handler))
+
+    with pytest.raises(RutrackerApiError, match="Cloudflare"):
+        await provider.search("matrix")
+    await asyncio.sleep(0.01)
+
+    assert logins[-1] is True
