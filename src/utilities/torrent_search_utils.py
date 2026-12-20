@@ -89,6 +89,9 @@ def _build_provider_queries(
     return queries
 
 
+_TITLES = {"kinozal": "Kinozal", "rutracker": "RuTracker"}
+
+
 async def perform_torrent_search(
     query: str,
     message: Message,
@@ -161,6 +164,7 @@ async def perform_torrent_search(
         results_list = await asyncio.gather(*tasks, return_exceptions=True)
         raw_results = []
         provider_stats: dict[str, int] = {}
+        provider_ok: set[str] = set()
 
         for (provider, query, _), res in zip(tasks_with_info, results_list, strict=True):
             provider_name = provider.name
@@ -174,12 +178,20 @@ async def perform_torrent_search(
                 )
                 provider_stats[provider_name] = provider_stats.get(provider_name, 0)
             elif isinstance(res, list):
+                provider_ok.add(provider_name)
                 count = len(res)
                 provider_stats[provider_name] = provider_stats.get(provider_name, 0) + count
                 raw_results.extend(res)
                 search_logger.info(
                     "Found torrents", provider=provider_name, query=query, count=count
                 )
+
+        failed_providers = [p.name for p in active_providers if p.name not in provider_ok]
+        failure_note = (
+            f"\n\n⚠️ Не удалось поискать: {', '.join(_TITLES.get(n, n) for n in failed_providers)}."
+            if failed_providers
+            else ""
+        )
 
         for provider_name, total_count in provider_stats.items():
             search_logger.info(
@@ -213,7 +225,7 @@ async def perform_torrent_search(
     if not results:
         duration_ms = int((perf_counter() - started_at) * 1000)
         search_logger.info("No torrent results found after filtering", duration_ms=duration_ms)
-        await target_message.edit_text("По запросу ничего не найдено.")
+        await target_message.edit_text("По запросу ничего не найдено." + failure_note)
         return
 
     results = _sort_and_group_results(results)
@@ -238,11 +250,12 @@ async def perform_torrent_search(
             season_number=season_number,
         )
         if not keyboard.inline_keyboard:
-            await target_message.edit_text("По запросу ничего не найдено.")
+            await target_message.edit_text("По запросу ничего не найдено." + failure_note)
             return
 
         message_text = (
             f"Выберите результат{' для «' + requested_item + '»' if requested_item else ''}:"
+            + failure_note
         )
         await target_message.edit_text(message_text, reply_markup=keyboard)
         duration_ms = int((perf_counter() - started_at) * 1000)

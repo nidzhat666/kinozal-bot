@@ -128,7 +128,7 @@ async def test_cloudflare_challenge_on_search_starts_fresh_login(monkeypatch, cr
     provider = RutrackerTorrentProvider(credentials=credentials)
     provider._session = TrackerSession(transport=httpx.MockTransport(handler))
 
-    with pytest.raises(RutrackerApiError, match="Cloudflare"):
+    with pytest.raises(RutrackerApiError, match="could not log in"):
         await provider.search("matrix")
     await asyncio.sleep(0.01)
 

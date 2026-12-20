@@ -78,7 +78,7 @@ async def test_cloudflare_challenge_on_search_starts_fresh_login(monkeypatch, cr
     provider = KinozalTorrentProvider(credentials=credentials)
     provider._session = TrackerSession(transport=httpx.MockTransport(handler))
 
-    with pytest.raises(KinozalApiError, match="Cloudflare"):
+    with pytest.raises(KinozalApiError, match="could not log in"):
         await provider.search("matrix")
     await asyncio.sleep(0.01)
 
@@ -112,3 +112,38 @@ async def test_challenge_after_restart_reuses_browser_cookies_and_retries(monkey
 
     assert await provider.search("matrix") == []
     assert logins == [False]
+
+
+@pytest.mark.asyncio
+async def test_search_waits_for_captcha_login_then_returns_results(monkeypatch, credentials):
+    import httpx
+
+    from torrents.session import TrackerSession
+
+    logins: list[bool] = []
+    page = (
+        '<table><tr class="bg"><td class="nam"><a href="/details.php?id=7">Matrix</a></td>'
+        '<td class="s">1</td><td class="s">1 ГБ</td></tr></table>'
+    )
+
+    async def login(_credentials, *, session, fresh=False):
+        logins.append(fresh)
+        await asyncio.sleep(0.05)  # the owner solving the captcha
+        session.cookies.set("cf_clearance", "new", domain="kinozal.guru")
+        return session.cookie_dict()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "cf_clearance=new" in request.headers.get("cookie", ""):
+            return httpx.Response(200, text=page)
+        return httpx.Response(403, text="<title>Just a moment...</title>")
+
+    monkeypatch.setattr(kz_module, "_authenticate", login)
+    provider = KinozalTorrentProvider(credentials=credentials)
+    provider._session = TrackerSession(transport=httpx.MockTransport(handler))
+    # Cookies from an earlier login that Cloudflare no longer accepts.
+    provider._session.cookies.set("uid", "1", domain="kinozal.guru")
+
+    results = await provider.search("matrix")
+
+    assert len(results) == 1
+    assert logins == [True]

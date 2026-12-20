@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,12 +37,7 @@ PROVIDER_NAME = "kinozal"
 
 _AUTH_TTL_SECONDS = 30 * 60
 _AUTH_FAILURE_COOLDOWN = 60
-# How long a search waits for a login that needs no human before giving up.
-_QUICK_LOGIN_SECONDS = 15
-_CHALLENGE_MESSAGE = (
-    "Kinozal is behind a Cloudflare check: a noVNC link was sent to Telegram, "
-    "solve it and repeat the request."
-)
+_LOGIN_FAILED_MESSAGE = "Kinozal: could not log in (captcha not solved in time?)"
 
 
 class _SessionExpiredError(KinozalApiError):
@@ -595,37 +589,35 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
         )
 
     async def _with_challenge_retry(self, call: Callable[[], Awaitable[T]]) -> T:
-        """Run ``call``; on a Cloudflare page, recover once and try again."""
-        try:
-            return await call()
-        except _SessionExpiredError as exc:
-            if not await self._recover_from_challenge():
-                raise KinozalApiError(_CHALLENGE_MESSAGE) from exc
-        try:
-            return await call()
-        except _SessionExpiredError as exc:
-            # The browser's cookies do not work either: start over with the owner.
-            self._fresh_login = True
-            self._auth.refresh()
-            raise KinozalApiError(_CHALLENGE_MESSAGE) from exc
+        """Run ``call``; on a Cloudflare page, log in again and retry.
 
-    async def _recover_from_challenge(self) -> bool:
-        """React to a Cloudflare page; True if the request is worth retrying now.
-
-        Cookies the session already had have stopped working, so the browser's
-        are wiped and the owner gets the noVNC link. Without any (e.g. after a
-        restart), the browser profile's cookies are tried first, which usually
-        takes a couple of seconds and needs no one.
+        Waits for the login, including a captcha solved by the owner over
+        noVNC, so the caller gets real results instead of an empty answer.
+        Cookies the session already used are known to be stale, so those go
+        straight to a fresh login; otherwise (e.g. after a restart) the
+        browser profile's cookies are tried first, which needs no one.
         """
+        try:
+            return await call()
+        except _SessionExpiredError:
+            pass
+
+        stale = "uid" in self._session.cookie_dict()
+        for fresh in (True,) if stale else (False, True):
+            if not await self._relogin(fresh=fresh):
+                raise KinozalApiError(_LOGIN_FAILED_MESSAGE)
+            try:
+                return await call()
+            except _SessionExpiredError:
+                continue
+        raise KinozalApiError(_LOGIN_FAILED_MESSAGE)
+
+    async def _relogin(self, *, fresh: bool) -> bool:
+        """Log in again (joining a login already running); True on success."""
         if not self._credentials.get("username") or not self._credentials.get("password"):
             return False
-        self._fresh_login = "uid" in self._session.cookie_dict()
-        task = self._auth.refresh()
-        try:
-            cookies = await asyncio.wait_for(asyncio.shield(task), _QUICK_LOGIN_SECONDS)
-        except TimeoutError:
-            return False
-        return bool(cookies)
+        self._fresh_login = fresh
+        return bool(await self._auth.refresh())
 
     def build_queries(
         self,
