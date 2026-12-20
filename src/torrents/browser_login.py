@@ -30,6 +30,23 @@ _POLL_INTERVAL_SECONDS = 2.0
 # Give a plain login (no captcha shown) a moment before pinging the owner.
 _SILENT_GRACE_SECONDS = 6.0
 
+_STEP_TIMEOUT_SECONDS = 10.0
+
+_FILL_JS = """
+(fields) => {
+  let filled = 0;
+  for (const [name, value] of Object.entries(fields)) {
+    const input = document.querySelector(`input[name="${name}"]`);
+    if (!input || input.value) continue;
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    filled += 1;
+  }
+  return filled;
+}
+"""
+
 _SUBMIT_WHEN_READY_JS = """
 () => {
   const password = document.querySelector('input[type="password"]');
@@ -145,13 +162,13 @@ def _adopt(session: TrackerSession, cookies: list[dict], user_agent: str | None)
 
 
 async def _fill_credentials(page: _Page, credential_fields: dict[str, str]) -> None:
-    for name, value in credential_fields.items():
-        field = page.locator(f'input[name="{name}"]')
-        try:
-            if await field.count() and not await field.first.input_value():
-                await field.first.fill(value)
-        except Exception:  # the page may navigate under us; retried next tick
-            continue
+    # Set the values from JS: Playwright's fill() waits for animation frames,
+    # which Chromium does not draw for a window it thinks is hidden (Xvfb, no
+    # window manager), so it hung until its timeout and left the form empty.
+    try:
+        await asyncio.wait_for(page.evaluate(_FILL_JS, credential_fields), _STEP_TIMEOUT_SECONDS)
+    except Exception:  # the page may navigate under us; retried next tick
+        return
 
 
 async def wait_for_login(
@@ -178,7 +195,7 @@ async def wait_for_login(
     notified = False
 
     while True:
-        cookies = await read_cookies()
+        cookies = await asyncio.wait_for(read_cookies(), _STEP_TIMEOUT_SECONDS)
         if _matching(cookies, success_cookie_names):
             return cookies
 
@@ -191,7 +208,9 @@ async def wait_for_login(
         await _fill_credentials(page, credential_fields)
         if not auto_submitted:
             try:
-                state = await page.evaluate(_SUBMIT_WHEN_READY_JS)
+                state = await asyncio.wait_for(
+                    page.evaluate(_SUBMIT_WHEN_READY_JS), _STEP_TIMEOUT_SECONDS
+                )
             except Exception:
                 state = "navigating"
             # Submit at most once: a rejected login re-renders the form, and

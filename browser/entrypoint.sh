@@ -37,6 +37,10 @@ while true; do
         --no-default-browser-check \
         --disable-dev-shm-usage \
         --password-store=basic \
+        --disable-backgrounding-occluded-windows \
+        --disable-renderer-backgrounding \
+        --disable-background-timer-throttling \
+        --hide-crash-restore-bubble \
         --user-data-dir=/data/profile \
         --remote-debugging-port=9222 \
         --window-position=0,0 \

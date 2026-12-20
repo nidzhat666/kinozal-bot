@@ -40,7 +40,11 @@ class FakePage:
     def locator(self, selector: str) -> FakeField:
         return FakeField(self, selector.split('"')[1])
 
-    async def evaluate(self, _expression: str, _arg: object = None) -> str:
+    async def evaluate(self, _expression: str, arg: object = None) -> object:
+        if isinstance(arg, dict):  # _FILL_JS
+            for name, value in arg.items():
+                self.values.setdefault(name, value)
+            return len(arg)
         state = self._states.pop(0) if self._states else "captcha"
         if state == "submitted":
             self.submits += 1
