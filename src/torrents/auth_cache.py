@@ -69,6 +69,17 @@ class CachedAuth:
         self._failure = None
         self._valid_until = 0.0
 
+    def refresh(self) -> asyncio.Task[dict[str, str]]:
+        """Log in again in the background; join a login that is already running.
+
+        The task resolves to the new cookies, or ``{}`` if the login failed.
+        """
+        if self._background is not None and not self._background.done():
+            return self._background
+        self.invalidate()
+        self._background = asyncio.get_running_loop().create_task(self._get_quietly())
+        return self._background
+
     def get_nowait(self) -> dict[str, str]:
         """Return what is cached now; start a login in the background if needed.
 

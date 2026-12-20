@@ -82,4 +82,33 @@ async def test_cloudflare_challenge_on_search_starts_fresh_login(monkeypatch, cr
         await provider.search("matrix")
     await asyncio.sleep(0.01)
 
-    assert logins == [True]
+    # First the browser profile's cookies (no human), then — as those fail
+    # too — a fresh login that asks the owner.
+    assert logins == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_challenge_after_restart_reuses_browser_cookies_and_retries(monkeypatch, credentials):
+    import httpx
+
+    from torrents.session import TrackerSession
+
+    logins: list[bool] = []
+
+    async def login(_credentials, *, session, fresh=False):
+        logins.append(fresh)
+        session.cookies.set("cf_clearance", "ok", domain="kinozal.guru")
+        session.cookies.set("uid", "1", domain="kinozal.guru")
+        return session.cookie_dict()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "cf_clearance=ok" in request.headers.get("cookie", ""):
+            return httpx.Response(200, text="<html></html>")
+        return httpx.Response(403, text="<title>Just a moment...</title>")
+
+    monkeypatch.setattr(kz_module, "_authenticate", login)
+    provider = KinozalTorrentProvider(credentials=credentials)
+    provider._session = TrackerSession(transport=httpx.MockTransport(handler))
+
+    assert await provider.search("matrix") == []
+    assert logins == [False]

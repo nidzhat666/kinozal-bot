@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 import aiofile
 import httpx
@@ -27,12 +28,18 @@ from utilities.logger_utils import get_provider_logger
 from utilities.query_builders import build_expressive_queries
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from models.search_provider_types import MediaDetails
+
+T = TypeVar("T")
 
 PROVIDER_NAME = "kinozal"
 
 _AUTH_TTL_SECONDS = 30 * 60
 _AUTH_FAILURE_COOLDOWN = 60
+# How long a search waits for a login that needs no human before giving up.
+_QUICK_LOGIN_SECONDS = 15
 _CHALLENGE_MESSAGE = (
     "Kinozal is behind a Cloudflare check: a noVNC link was sent to Telegram, "
     "solve it and repeat the request."
@@ -578,24 +585,47 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
         requested_item: str | None = None,
         requested_type: str | None = None,
     ) -> list[MovieSearchResult]:
-        try:
-            return await _search_movies(
+        return await self._with_challenge_retry(
+            lambda: _search_movies(
                 query,
                 requested_item=requested_item,
                 requested_type=requested_type,
                 session=self._session,
             )
+        )
+
+    async def _with_challenge_retry(self, call: Callable[[], Awaitable[T]]) -> T:
+        """Run ``call``; on a Cloudflare page, recover once and try again."""
+        try:
+            return await call()
         except _SessionExpiredError as exc:
-            self._start_relogin()
+            if not await self._recover_from_challenge():
+                raise KinozalApiError(_CHALLENGE_MESSAGE) from exc
+        try:
+            return await call()
+        except _SessionExpiredError as exc:
+            # The browser's cookies do not work either: start over with the owner.
+            self._fresh_login = True
+            self._auth.refresh()
             raise KinozalApiError(_CHALLENGE_MESSAGE) from exc
 
-    def _start_relogin(self) -> None:
-        """Wipe the cookies and log in again in the background (sends the noVNC link)."""
+    async def _recover_from_challenge(self) -> bool:
+        """React to a Cloudflare page; True if the request is worth retrying now.
+
+        Cookies the session already had have stopped working, so the browser's
+        are wiped and the owner gets the noVNC link. Without any (e.g. after a
+        restart), the browser profile's cookies are tried first, which usually
+        takes a couple of seconds and needs no one.
+        """
         if not self._credentials.get("username") or not self._credentials.get("password"):
-            return
-        self._fresh_login = True
-        self._auth.invalidate()
-        self._auth.get_nowait()
+            return False
+        self._fresh_login = "uid" in self._session.cookie_dict()
+        task = self._auth.refresh()
+        try:
+            cookies = await asyncio.wait_for(asyncio.shield(task), _QUICK_LOGIN_SECONDS)
+        except TimeoutError:
+            return False
+        return bool(cookies)
 
     def build_queries(
         self,
@@ -615,11 +645,9 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
         )
 
     async def get_movie_detail(self, movie_id: int | str) -> MovieDetails:
-        try:
-            return await _fetch_movie_details(movie_id, session=self._session)
-        except _SessionExpiredError as exc:
-            self._start_relogin()
-            raise KinozalApiError(_CHALLENGE_MESSAGE) from exc
+        return await self._with_challenge_retry(
+            lambda: _fetch_movie_details(movie_id, session=self._session)
+        )
 
     async def download_movie(self, movie_id: int | str) -> DownloadResult:
         await self._get_cookies()

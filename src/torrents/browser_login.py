@@ -286,6 +286,11 @@ async def _login_in_browser(
                     logger.info("Reusing tracker cookies from the browser profile")
                     return _adopt(session, stored, await _user_agent(browser))
 
+            # Tabs left by a login the bot never finished (e.g. it restarted).
+            for stale in list(context.pages):
+                if urlsplit(stale.url).hostname == host:
+                    await stale.close()
+
             page = await context.new_page()
             try:
                 await page.goto(login_url, wait_until="domcontentloaded", timeout=30_000)

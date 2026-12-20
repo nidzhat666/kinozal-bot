@@ -6,7 +6,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 import bleach
 import httpx
@@ -27,7 +27,11 @@ from utilities.logger_utils import get_provider_logger
 from utilities.query_builders import build_flat_queries
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from models.search_provider_types import MediaDetails
+
+T = TypeVar("T")
 
 PROVIDER_NAME = "rutracker"
 
@@ -35,6 +39,8 @@ _MAX_RETRIES = 2
 _RETRY_BACKOFF_SECONDS = (0.5, 1.5)
 _AUTH_TTL_SECONDS = 30 * 60
 _AUTH_FAILURE_COOLDOWN = 60
+# How long a search waits for a login that needs no human before giving up.
+_QUICK_LOGIN_SECONDS = 15
 _CHALLENGE_MESSAGE = (
     "Rutracker is behind a Cloudflare check: a noVNC link was sent to Telegram, "
     "solve it and repeat the request."
@@ -785,21 +791,44 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
     ) -> list[MovieSearchResult]:
         """Search for torrents on Rutracker."""
         self._get_cookies_nowait()
-        try:
-            return await self._search(
+        return await self._with_challenge_retry(
+            lambda: self._search(
                 query, requested_item=requested_item, requested_type=requested_type
             )
+        )
+
+    async def _with_challenge_retry(self, call: Callable[[], Awaitable[T]]) -> T:
+        """Run ``call``; on a Cloudflare page, recover once and try again."""
+        try:
+            return await call()
         except _SessionExpiredError as exc:
-            self._start_relogin()
+            if not await self._recover_from_challenge():
+                raise RutrackerApiError(_CHALLENGE_MESSAGE) from exc
+        try:
+            return await call()
+        except _SessionExpiredError as exc:
+            # The browser's cookies do not work either: start over with the owner.
+            self._fresh_login = True
+            self._auth.refresh()
             raise RutrackerApiError(_CHALLENGE_MESSAGE) from exc
 
-    def _start_relogin(self) -> None:
-        """Wipe the cookies and log in again in the background (sends the noVNC link)."""
+    async def _recover_from_challenge(self) -> bool:
+        """React to a Cloudflare page; True if the request is worth retrying now.
+
+        Cookies the session already had have stopped working, so the browser's
+        are wiped and the owner gets the noVNC link. Without any (e.g. after a
+        restart), the browser profile's cookies are tried first, which usually
+        takes a couple of seconds and needs no one.
+        """
         if not self._credentials.get("username") or not self._credentials.get("password"):
-            return
-        self._fresh_login = True
-        self._auth.invalidate()
-        self._auth.get_nowait()
+            return False
+        self._fresh_login = "bb_session" in self._session.cookie_dict()
+        task = self._auth.refresh()
+        try:
+            cookies = await asyncio.wait_for(asyncio.shield(task), _QUICK_LOGIN_SECONDS)
+        except TimeoutError:
+            return False
+        return bool(cookies)
 
     async def _search(
         self,
@@ -839,7 +868,9 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
 
         try:
             self._get_cookies_nowait()
-            html = await _fetch_torrent_page(movie_id, self._session)
+            html = await self._with_challenge_retry(
+                lambda: _fetch_torrent_page(movie_id, self._session)
+            )
             soup = BeautifulSoup(html, "html.parser")
             post_body_html = _extract_post_body_html(soup)
 
@@ -871,9 +902,8 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
                 torrent_details=[],
                 torrent_html_content=cleaned_html,
             )
-        except _SessionExpiredError as exc:
-            self._start_relogin()
-            raise RutrackerApiError(_CHALLENGE_MESSAGE) from exc
+        except RutrackerApiError:
+            raise
         except Exception as exc:
             error_type = type(exc).__name__
             error_message = f"Error fetching Rutracker movie detail for id {movie_id}: {exc}"
