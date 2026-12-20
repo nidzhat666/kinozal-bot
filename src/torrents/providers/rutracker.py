@@ -333,7 +333,14 @@ async def _get_search_text(query: str, session: TrackerSession | None = None) ->
     params = {"nm": query}
     data = {"f[]": "-1", "o": "10", "s": "2", "pn": "", "nm": query}
     response = await _request_with_retry("POST", url, session=session, params=params, data=data)
+    _raise_if_unavailable(response.text)
     return response.text
+
+
+def _raise_if_unavailable(html: str) -> None:
+    """A maintenance page parses as "no results"; report it as a failure instead."""
+    if "временно отключен" in html and "tor-tbl" not in html:
+        raise RutrackerApiError("Rutracker is temporarily down for maintenance")
 
 
 async def _fetch_torrent_page(movie_id: int | str, session: TrackerSession | None = None) -> str:

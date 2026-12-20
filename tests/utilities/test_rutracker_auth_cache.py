@@ -133,3 +133,13 @@ async def test_cloudflare_challenge_on_search_starts_fresh_login(monkeypatch, cr
     await asyncio.sleep(0.01)
 
     assert logins[-1] is True
+
+
+def test_maintenance_page_is_an_error_not_empty_results():
+    from services.exceptions import RutrackerApiError
+
+    with pytest.raises(RutrackerApiError, match="maintenance"):
+        rt_module._raise_if_unavailable(
+            "<title>RuTracker.org</title>Форум временно отключен на профилактические работы"
+        )
+    rt_module._raise_if_unavailable('<table id="tor-tbl"></table>')

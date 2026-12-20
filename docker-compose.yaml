@@ -6,6 +6,8 @@ services:
 
   bot:
     container_name: kinozal_bot
+    # Reaps Chromium's child processes: PID 1 (infisical) does not.
+    init: true
     depends_on:
       - cache
     build: .
