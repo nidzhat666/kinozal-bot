@@ -1,7 +1,7 @@
 """What is already in Plex, keyed by TMDB id.
 
-The whole library is read in a few requests (movies, shows, seasons of every
-show section) and kept in memory for a few minutes, so marking search results
+The whole library is read in a few requests (movies, shows and episodes of
+every section) and kept in memory for a few minutes, so marking search results
 costs nothing per item. When Plex can't be reached the index is empty and the
 bot simply shows no marks.
 """
@@ -23,8 +23,9 @@ logger = get_logger(__name__)
 CACHE_TTL_SECONDS = 300
 REQUEST_TIMEOUT_SECONDS = 5.0
 
-# Plex movie/show/season item types for /library/sections/{key}/all?type=
-_TYPE_SEASON = 3
+# Item type for /library/sections/{key}/all?type=. Seasons (type 3) come
+# without leafCount there, so episodes are fetched and counted instead.
+_TYPE_EPISODE = 4
 
 # New Plex agents list every external id in Guid: [{"id": "tmdb://603"}].
 # Legacy agents put it in the item's own guid:
@@ -57,7 +58,7 @@ def extract_tmdb_id(item: dict) -> int | None:
 def build_library(
     movie_items: list[dict],
     show_items: list[dict],
-    season_items: list[dict],
+    episode_items: list[dict],
 ) -> PlexLibrary:
     library = PlexLibrary()
     for item in movie_items:
@@ -70,15 +71,19 @@ def build_library(
             show_by_rating_key[str(item.get("ratingKey"))] = tmdb_id
             library.shows.setdefault(tmdb_id, {})
 
-    for season in season_items:
-        tmdb_id = show_by_rating_key.get(str(season.get("parentRatingKey")))
-        number = season.get("index")
-        episodes = season.get("leafCount") or 0
-        if tmdb_id is None or number is None or number <= 0 or episodes <= 0:
+    # (show rating key, season) -> episode numbers
+    episodes: dict[tuple[str, int], set[int | None]] = {}
+    for episode in episode_items:
+        show_key = str(episode.get("grandparentRatingKey"))
+        season = episode.get("parentIndex")
+        if show_key not in show_by_rating_key or season is None or season <= 0:
             continue
-        seasons = library.shows[tmdb_id]
+        episodes.setdefault((show_key, season), set()).add(episode.get("index"))
+
+    for (show_key, season), numbers in episodes.items():
+        seasons = library.shows[show_by_rating_key[show_key]]
         # The same show may live in two sections (e.g. 4K and HD copies).
-        seasons[number] = max(seasons.get(number, 0), episodes)
+        seasons[season] = max(seasons.get(season, 0), len(numbers))
     return library
 
 
@@ -146,14 +151,14 @@ class PlexLibraryIndex:
 
             requests = [self._section_items(client, k) for k in movie_keys]
             requests += [self._section_items(client, k) for k in show_keys]
-            requests += [self._section_items(client, k, _TYPE_SEASON) for k in show_keys]
+            requests += [self._section_items(client, k, _TYPE_EPISODE) for k in show_keys]
             results = await asyncio.gather(*requests)
 
         n_movies, n_shows = len(movie_keys), len(show_keys)
         return build_library(
             movie_items=_flatten(results[:n_movies]),
             show_items=_flatten(results[n_movies : n_movies + n_shows]),
-            season_items=_flatten(results[n_movies + n_shows :]),
+            episode_items=_flatten(results[n_movies + n_shows :]),
         )
 
     async def _section_items(

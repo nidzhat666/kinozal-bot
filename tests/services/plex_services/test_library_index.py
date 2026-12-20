@@ -25,29 +25,35 @@ class TestExtractTmdbId:
         assert extract_tmdb_id(item) is None
 
 
+def episodes(show_key, season: int, count: int) -> list[dict]:
+    return [
+        {"grandparentRatingKey": show_key, "parentIndex": season, "index": n}
+        for n in range(1, count + 1)
+    ]
+
+
 class TestBuildLibrary:
     def test_movies_and_show_seasons(self):
         movies = [{"Guid": [{"id": "tmdb://603"}]}, {"guid": "local://1"}]
         shows = [{"ratingKey": "10", "Guid": [{"id": "tmdb://1399"}]}]
-        seasons = [
-            {"parentRatingKey": "10", "index": 1, "leafCount": 10},
-            {"parentRatingKey": "10", "index": 2, "leafCount": 4},
-        ]
 
-        library = build_library(movies, shows, seasons)
+        library = build_library(movies, shows, episodes("10", 1, 10) + episodes("10", 2, 4))
 
         assert library.has_movie(603)
         assert not library.has_movie(604)
         assert library.show_seasons(1399) == {1: 10, 2: 4}
 
-    def test_specials_and_empty_seasons_are_ignored(self):
+    def test_show_without_episodes_has_no_seasons(self):
         shows = [{"ratingKey": 10, "Guid": [{"id": "tmdb://1399"}]}]
-        seasons = [
-            {"parentRatingKey": 10, "index": 0, "leafCount": 3},
-            {"parentRatingKey": 10, "index": 1, "leafCount": 0},
-        ]
 
-        library = build_library([], shows, seasons)
+        library = build_library([], shows, episodes(10, 0, 3))
+
+        assert library.show_seasons(1399) == {}
+
+    def test_episodes_of_unknown_shows_are_ignored(self):
+        shows = [{"ratingKey": "10", "Guid": [{"id": "tmdb://1399"}]}]
+
+        library = build_library([], shows, episodes("99", 1, 3))
 
         assert library.show_seasons(1399) == {}
 
@@ -56,12 +62,8 @@ class TestBuildLibrary:
             {"ratingKey": "10", "Guid": [{"id": "tmdb://1399"}]},
             {"ratingKey": "20", "Guid": [{"id": "tmdb://1399"}]},
         ]
-        seasons = [
-            {"parentRatingKey": "10", "index": 1, "leafCount": 3},
-            {"parentRatingKey": "20", "index": 1, "leafCount": 10},
-            {"parentRatingKey": "20", "index": 2, "leafCount": 5},
-        ]
+        items = episodes("10", 1, 3) + episodes("20", 1, 10) + episodes("20", 2, 5)
 
-        library = build_library([], shows, seasons)
+        library = build_library([], shows, items)
 
         assert library.show_seasons(1399) == {1: 10, 2: 5}
