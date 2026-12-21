@@ -172,9 +172,9 @@ async def _get_text(
 
     try:
         if session is not None:
-            response = await session.get(url, params=params, timeout=30.0)
+            response = await session.get(url, params=params, timeout=60.0)
         else:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
                 response = await client.get(url, params=params)
         duration_ms = int((perf_counter() - start_time) * 1000)
         logger.info(

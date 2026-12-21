@@ -37,7 +37,7 @@ class TrackerSession:
         self._transport = transport
         self.cookies = httpx.Cookies()
 
-    def _client(self, timeout: float = 30.0) -> httpx.AsyncClient:
+    def _client(self, timeout: float = 60.0) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             cookies=self.cookies,
             headers={**DEFAULT_HEADERS, "User-Agent": self.user_agent},
@@ -48,7 +48,7 @@ class TrackerSession:
         )
 
     async def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
-        timeout = kwargs.pop("timeout", 30.0)
+        timeout = kwargs.pop("timeout", 60.0)
         async with self._client(float(timeout)) as client:
             response = await client.request(method, url, **kwargs)
             self.cookies.update(client.cookies)

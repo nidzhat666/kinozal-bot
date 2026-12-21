@@ -42,8 +42,8 @@ _RETRY_BACKOFF_SECONDS = (0.5, 1.5)
 _AUTH_TTL_SECONDS = 24 * 60 * 60
 _AUTH_FAILURE_COOLDOWN = 60
 _LOGIN_FAILED_MESSAGE = "Rutracker: could not log in (Cloudflare challenge failed?)"
-_DEFAULT_HTTP_TIMEOUT = 30.0
-_DETAIL_HTTP_TIMEOUT = 30.0
+_DEFAULT_HTTP_TIMEOUT = 60.0
+_DETAIL_HTTP_TIMEOUT = 60.0
 
 
 def get_url(path: str = "") -> str:
