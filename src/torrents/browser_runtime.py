@@ -1,9 +1,10 @@
-"""Chromium (and its noVNC viewer) started on demand, stopped right after.
+"""Chromium started on demand, stopped right after.
 
 Nothing runs while the bot is idle. A tracker login starts a virtual screen
 (Xvfb) and Chromium with the persistent profile, reads or earns the cookies,
-and shuts everything down again. The noVNC viewer (x11vnc + websockify) only
-starts when a human has to solve a captcha.
+and shuts everything down again. Chromium sends its traffic through the
+tracker proxy when one is configured, so Cloudflare binds clearance to the
+same IP as the bot's ``httpx`` session and 2captcha.
 
 Chromium is launched by hand rather than through Playwright's ``launch``:
 Playwright adds automation flags (``--enable-automation``, a webdriver
@@ -49,9 +50,7 @@ class BrowserRuntime:
         display: str = ":99",
         screen_size: tuple[int, int] = (1280, 900),
         cdp_port: int = 9222,
-        vnc_password: str | None = None,
-        novnc_port: int = 6080,
-        novnc_web_root: str = "/usr/share/novnc",
+        proxy_url: str | None = None,
         extra_args: Sequence[str] = (),
     ) -> None:
         self._profile_dir = Path(profile_dir)
@@ -59,15 +58,12 @@ class BrowserRuntime:
         self._display = display
         self._screen_size = screen_size
         self._cdp_port = cdp_port
-        self._vnc_password = vnc_password
-        self._novnc_port = novnc_port
-        self._novnc_web_root = novnc_web_root
+        self._proxy_url = proxy_url
         self._extra_args = tuple(extra_args)
         # Without Xvfb (a developer's Mac) Chromium uses the real screen.
         self._use_xvfb = shutil.which("Xvfb") is not None
         self._processes: list[asyncio.subprocess.Process] = []
         self._chromium: asyncio.subprocess.Process | None = None
-        self._viewer_started = False
 
     @property
     def cdp_url(self) -> str:
@@ -122,34 +118,13 @@ class BrowserRuntime:
             "--window-position=0,0",
             f"--window-size={width},{height}",
             "--lang=ru-RU",
+            *([f"--proxy-server={self._proxy_url}"] if self._proxy_url else []),
             *self._extra_args,
             "about:blank",
         ]
         self._chromium = await self._spawn(self._executable, *args, env=env)
         await self._wait_for_cdp()
         _logger.info("Browser started")
-
-    async def start_viewer(self) -> None:
-        """Start noVNC so a human can see and click; idempotent."""
-        if self._viewer_started or not self._use_xvfb:
-            return
-        if not self._vnc_password:
-            raise BrowserStartError("VNC_PASSWORD is not set: refusing to expose noVNC")
-        passwd = Path(f"/tmp/vnc-{os.getpid()}.passwd")
-        proc = await asyncio.create_subprocess_exec(
-            "x11vnc", "-storepasswd", self._vnc_password, str(passwd),
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )  # fmt: skip
-        await proc.wait()
-        await self._spawn(
-            "x11vnc", "-display", self._display, "-rfbauth", str(passwd), "-rfbport", "5900",
-            "-localhost", "-forever", "-shared", "-quiet", "-noxdamage",
-        )  # fmt: skip
-        await self._spawn(
-            "websockify", "--web", self._novnc_web_root, str(self._novnc_port), "localhost:5900"
-        )
-        self._viewer_started = True
-        _logger.info("noVNC viewer started")
 
     async def stop(self) -> None:
         """Stop everything this runtime started.
@@ -174,7 +149,6 @@ class BrowserRuntime:
             _logger.info("Browser stopped")
         self._processes.clear()
         self._chromium = None
-        self._viewer_started = False
 
     async def _spawn(self, *command: str, env: dict[str, str] | None = None):
         process = await asyncio.create_subprocess_exec(

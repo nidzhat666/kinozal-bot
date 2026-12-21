@@ -32,7 +32,7 @@ services:
     env_file:
       - .env
     # Browser profile (tracker cookies). Chromium runs only during a login;
-    # its noVNC viewer listens on 6080 only while a captcha waits for you.
+    # tracker and 2captcha traffic goes through the homeserver tracker-proxy.
     volumes:
       - browser-profile:/data
     stdin_open: true # docker run -i

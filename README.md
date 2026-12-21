@@ -55,23 +55,32 @@ Open `.env` and fill in the required variables:
 | `KINOZAL_USERNAME` / `KINOZAL_PASSWORD` | Kinozal credentials | if `USE_KINOZAL=1` |
 | `RUTRACKER_USERNAME` / `RUTRACKER_PASSWORD` | Rutracker credentials | if `USE_RUTRACKER=1` |
 | `BROWSER_PROFILE_DIR` | Chromium profile with the tracker cookies (default `/data/profile`) | no |
-| `NOVNC_PUBLIC_URL` | noVNC link sent to you when a captcha must be solved | yes |
-| `VNC_PASSWORD` | Password of the noVNC session (x11vnc uses the first 8 characters) | yes |
-| `LOGIN_NOTIFY_CHAT_ID` | Telegram chat that gets the noVNC link | yes |
-| `BROWSER_LOGIN_TIMEOUT_SECONDS` | How long the bot waits for you to solve it (default 600) | no |
+| `BROWSER_LOGIN_TIMEOUT_SECONDS` | Whole browser login deadline, seconds (default 300) | no |
+| `TRACKER_PROXY_URL` | Proxy for Chromium and httpx tracker requests (same egress IP as 2captcha) | yes in production |
+| `TWOCAPTCHA_API_KEY` | 2captcha API key for Cloudflare Turnstile on tracker login | if a challenge is shown |
+| `TWOCAPTCHA_PROXY_URL` | Public proxy URL (`http://user:pass@host:port`) passed to 2captcha `TurnstileTask` | yes in production |
+| `TWOCAPTCHA_TIMEOUT_SECONDS` | How long to wait for a 2captcha solution (default 180) | no |
+| `TWOCAPTCHA_POLL_INTERVAL_SECONDS` | 2captcha result polling interval (default 5) | no |
 | `PLEX_URL` / `PLEX_TOKEN` | Plex for library refresh | no |
 
 #### Captcha on tracker login
 
 Kinozal and RuTracker sit behind Cloudflare. For a login the bot starts Chromium
-(with Xvfb) inside its own container, fills in the credentials and, if a captcha
-has to be solved by a human, starts noVNC on port `6080` and sends the link to
-`LOGIN_NOTIFY_CHAT_ID`. Once you are through, it copies the cookies and stops
-the browser and noVNC: nothing runs while the bot is idle. The profile in
-`BROWSER_PROFILE_DIR` keeps the cookies (they last about a year), so most
-logins finish in seconds without you.
+(with Xvfb) inside its own container, opens the login page and intercepts
+`turnstile.render` to grab the challenge parameters. It sends a 2captcha
+`TurnstileTask` **through the bot's own proxy**, then applies the returned token
+and `User-Agent` in the page, logs in and copies the cookies and `User-Agent`
+into the `TrackerSession`.
 
-Publish port `6080` of the bot container through nginx (with auth) or a VPN.
+Chromium, `httpx` and 2captcha must use one egress IP, otherwise Cloudflare
+rejects the clearance. The homeserver runs a `tracker-proxy` container
+(gost): `:3128` is published with basic auth for 2captcha
+(`TWOCAPTCHA_PROXY_URL`), while the bot reaches it inside the docker network
+without auth (`TRACKER_PROXY_URL=http://tracker-proxy:3129`). The profile in
+`BROWSER_PROFILE_DIR` keeps the cookies (they last about a year), so most logins
+finish in seconds without a paid solve or a browser captcha prompt.
+
+No noVNC or manual captcha solving is involved anymore.
 
 ### 3. Run locally
 

@@ -12,7 +12,7 @@ import bleach
 import httpx
 from bs4 import BeautifulSoup
 
-from bot.config import RUTRACKER_URL
+from bot.config import RUTRACKER_URL, TRACKER_PROXY_URL
 from models.movie_detail_service_types import (
     MovieDetails,
     MovieRatings,
@@ -41,7 +41,7 @@ _RETRY_BACKOFF_SECONDS = (0.5, 1.5)
 # would only start Chromium for nothing.
 _AUTH_TTL_SECONDS = 24 * 60 * 60
 _AUTH_FAILURE_COOLDOWN = 60
-_LOGIN_FAILED_MESSAGE = "Rutracker: could not log in (captcha not solved in time?)"
+_LOGIN_FAILED_MESSAGE = "Rutracker: could not log in (Cloudflare/2captcha failed?)"
 _DEFAULT_HTTP_TIMEOUT = 4.0
 _DETAIL_HTTP_TIMEOUT = 8.0
 
@@ -199,7 +199,7 @@ async def _authenticate(
     session: TrackerSession,
     fresh: bool = False,
 ) -> dict[str, str]:
-    """Log in through the on-demand browser (noVNC for captchas); return the cookies."""
+    """Log in through the on-demand browser (2captcha for Turnstile); return cookies."""
     started_at = perf_counter()
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="auth_start")
     logger.info("Authentication started", fresh=fresh)
@@ -743,7 +743,7 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
 
     def __init__(self, *, credentials: dict[str, str] | None = None) -> None:
         self._credentials = credentials or {}
-        self._session = TrackerSession()
+        self._session = TrackerSession(proxy_url=TRACKER_PROXY_URL)
         self._fresh_login = False
         self._auth = CachedAuth(
             self._login,
@@ -781,7 +781,7 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
         return await self._auth.get()
 
     def _get_cookies_nowait(self) -> dict[str, str]:
-        """Like ``_get_cookies`` but never waits for a (possibly manual) login."""
+        """Like ``_get_cookies`` but never waits for a (possibly slow) browser login."""
         if not self._credentials:
             return {}
         return self._auth.get_nowait()
@@ -806,8 +806,8 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
     async def _with_challenge_retry(self, call: Callable[[], Awaitable[T]]) -> T:
         """Run ``call``; on a Cloudflare page, log in again and retry.
 
-        Waits for the login, including a captcha solved by the owner over
-        noVNC, so the caller gets real results instead of an empty answer.
+        Waits for the automated browser login (with a 2captcha solve when
+        Cloudflare asks) so the caller gets real results instead of an empty answer.
         Cookies the session already used are known to be stale, so those go
         straight to a fresh login; otherwise (e.g. after a restart) the
         browser profile's cookies are tried first, which needs no one.

@@ -16,7 +16,6 @@ from sulguk import AiogramSulgukMiddleware
 
 from bot.config import (
     BASE_URL,
-    LOGIN_NOTIFY_CHAT_ID,
     TELEGRAM_BOT_TOKEN,
     USE_POLLING,
     WEBHOOK_PATH,
@@ -33,7 +32,6 @@ from handlers import (
     torrent_detailed_handler,
     torrents_statuses_handler,
 )
-from torrents.browser_login import set_login_notifier
 
 logger = structlog.get_logger(__name__)
 
@@ -43,17 +41,9 @@ bot.session.middleware(AiogramSulgukMiddleware())
 
 dp = Dispatcher()
 
-# Updates handled in the background, so a handler that waits for a manual
-# captcha does not hold the webhook request open (Telegram would resend it).
+# Updates handled in the background, so a slow tracker login does not hold the
+# webhook request open (Telegram would resend it).
 _update_tasks: set[asyncio.Task[None]] = set()
-
-
-async def _send_login_notice(text: str) -> None:
-    await bot.send_message(int(LOGIN_NOTIFY_CHAT_ID), text, disable_web_page_preview=True)
-
-
-if LOGIN_NOTIFY_CHAT_ID:
-    set_login_notifier(_send_login_notice)
 
 # Register routers
 dp.include_routers(
