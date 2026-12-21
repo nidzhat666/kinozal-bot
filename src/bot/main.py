@@ -10,7 +10,7 @@ setup_logging()
 
 import structlog
 from aiogram import Bot, Dispatcher
-from aiogram.types import BotCommand, Update
+from aiogram.types import BotCommand, CallbackQuery, Update
 from fastapi import FastAPI
 from sulguk import AiogramSulgukMiddleware
 
@@ -32,6 +32,7 @@ from handlers import (
     torrent_detailed_handler,
     torrents_statuses_handler,
 )
+from utilities.search_progress import release_message
 
 logger = structlog.get_logger(__name__)
 
@@ -44,6 +45,19 @@ dp = Dispatcher()
 # Updates handled in the background, so a slow tracker login does not hold the
 # webhook request open (Telegram would resend it).
 _update_tasks: set[asyncio.Task[None]] = set()
+
+
+@dp.callback_query.outer_middleware()
+async def _release_live_search(handler, event: CallbackQuery, data):
+    """A button pressed on a live search message hands that message to the user.
+
+    The search keeps running and still updates the cached results list, but it
+    must not overwrite a torrent card (or anything else) the button opened.
+    """
+    if event.message is not None:
+        release_message(event.message.chat.id, event.message.message_id)
+    return await handler(event, data)
+
 
 # Register routers
 dp.include_routers(

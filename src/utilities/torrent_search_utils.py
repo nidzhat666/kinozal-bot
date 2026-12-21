@@ -144,120 +144,51 @@ async def perform_torrent_search(
         return
 
     searched_providers = [p for p in active_providers if provider_queries.get(p.name)]
+    title = f"«{requested_item}»" if requested_item else f"«{query}»"
     progress = SearchProgress(
         target_message,
         [(p, len(provider_queries[p.name])) for p in searched_providers],
-        header=f"🔎 Ищу «{requested_item or query}»",
+        header=f"🔎 Ищу {title}",
     )
+    # One cache key for the whole search: buttons shown early and "back to
+    # results" from a torrent card always resolve to the latest full list.
+    results_cache_key = redis_callback_save({})
+    raw_results: list[MovieSearchResult] = []
 
-    async def run_query(provider: TorrentProviderProtocol, q: str) -> list[MovieSearchResult]:
+    async def run_query(
+        provider: TorrentProviderProtocol, q: str
+    ) -> tuple[TorrentProviderProtocol, str, list[MovieSearchResult] | Exception]:
         try:
             found = await provider.search(
                 q, requested_item=requested_item, requested_type=requested_type
             )
         except Exception as exc:
             progress.record_failure(provider.name, exc)
-            raise
-        progress.record_result(provider.name, len(found) if isinstance(found, list) else 0)
-        return found
+            return provider, q, exc
+        found = found if isinstance(found, list) else []
+        progress.record_result(provider.name, len(found))
+        return provider, q, found
 
-    tasks_with_info: list[tuple[TorrentProviderProtocol, str, object]] = [
-        (provider, q, run_query(provider, q))
-        for provider in searched_providers
-        for q in provider_queries[provider.name]
-    ]
-    tasks = [task for _, _, task in tasks_with_info]
-
-    try:
-        await progress.start()
-        try:
-            results_list = await asyncio.gather(*tasks, return_exceptions=True)
-        finally:
-            await progress.stop()
-        timing_note = "\n\n" + progress.summary()
-        raw_results = []
-        provider_stats: dict[str, int] = {}
-        provider_ok: set[str] = set()
-
-        for (provider, query, _), res in zip(tasks_with_info, results_list, strict=True):
-            provider_name = provider.name
-            if isinstance(res, Exception):
-                search_logger.warning(
-                    "Search failed",
-                    provider=provider_name,
-                    query=query,
-                    error_type=type(res).__name__,
-                    error_message=str(res),
-                )
-                provider_stats[provider_name] = provider_stats.get(provider_name, 0)
-            elif isinstance(res, list):
-                provider_ok.add(provider_name)
-                count = len(res)
-                provider_stats[provider_name] = provider_stats.get(provider_name, 0) + count
-                raw_results.extend(res)
-                search_logger.info(
-                    "Found torrents", provider=provider_name, query=query, count=count
-                )
-
-        failed_providers = [p.name for p in searched_providers if p.name not in provider_ok]
-        if failed_providers:
-            search_logger.warning("Providers failed", providers=failed_providers)
-
-        for provider_name, total_count in provider_stats.items():
-            search_logger.info(
-                "Total results across all queries",
-                provider=provider_name,
-                total_count=total_count,
-            )
-
-    except Exception as exc:
-        search_logger.error(
-            "Torrent search critical failure",
-            error_type=type(exc).__name__,
-            error_message=str(exc),
-            exc_info=True,
+    def build_results() -> tuple[list[MovieSearchResult], InlineKeyboardMarkup | None]:
+        results = _filter_and_process_results(
+            raw_results,
+            media_details,
+            season_number,
+            season_year,
+            season_pack_only=season_pack_only,
         )
-        await target_message.edit_text("Не удалось выполнить поиск по торрентам.")
-        return
-
-    results = _filter_and_process_results(
-        raw_results, media_details, season_number, season_year, season_pack_only=season_pack_only
-    )
-
-    filter_logger = logger.bind(component="utility", operation="filter_results")
-    filter_logger.info(
-        "Filter results completed",
-        count_before=len(raw_results),
-        count_after=len(results),
-        filtered_count=len(raw_results) - len(results),
-    )
-
-    if not results:
-        duration_ms = int((perf_counter() - started_at) * 1000)
-        search_logger.info("No torrent results found after filtering", duration_ms=duration_ms)
-        filtered_note = (
-            f"\nНайдено {len(raw_results)}, но ни одна раздача не подошла под фильтр."
-            if raw_results
-            else ""
+        if not results:
+            return [], None
+        results = _sort_and_group_results(results)
+        redis_callback_save(
+            {
+                "results": [r.model_dump(mode="json") for r in results],
+                "requested_item": requested_item,
+                "back_callback_key": back_callback_key,
+                "back_button_text": back_button_text,
+            },
+            key=results_cache_key,
         )
-        await target_message.edit_text(
-            "По запросу ничего не найдено." + filtered_note + timing_note
-        )
-        return
-
-    results = _sort_and_group_results(results)
-    _log_final_results_stats(results)
-
-    results_cache_key = redis_callback_save(
-        {
-            "results": [r.model_dump(mode="json") for r in results],
-            "requested_item": requested_item,
-            "back_callback_key": back_callback_key,
-            "back_button_text": back_button_text,
-        }
-    )
-
-    try:
         keyboard = format_torrent_search_results(
             results,
             results_cache_key,
@@ -266,26 +197,131 @@ async def perform_torrent_search(
             media_details=media_details,
             season_number=season_number,
         )
-        if not keyboard.inline_keyboard:
-            await target_message.edit_text("По запросу ничего не найдено." + timing_note)
+        return results, keyboard
+
+    choose_text = f"Выберите результат для {title}:" if requested_item else "Выберите результат:"
+
+    tasks = [
+        asyncio.ensure_future(run_query(provider, q))
+        for provider in searched_providers
+        for q in provider_queries[provider.name]
+    ]
+    try:
+        await progress.start()
+        try:
+            for next_done in asyncio.as_completed(tasks):
+                provider, q, res = await next_done
+                if isinstance(res, Exception):
+                    search_logger.warning(
+                        "Search failed",
+                        provider=provider.name,
+                        query=q,
+                        error_type=type(res).__name__,
+                        error_message=str(res),
+                    )
+                    continue
+                raw_results.extend(res)
+                search_logger.info(
+                    "Found torrents", provider=provider.name, query=q, count=len(res)
+                )
+                # A tracker finished while others still search: show its results
+                # now, the rest keep updating below them.
+                state = progress.providers[provider.name]
+                if (
+                    state.finished
+                    and state.found
+                    and not progress.all_finished
+                    and not progress.released
+                ):
+                    partial, keyboard = build_results()
+                    if keyboard is not None and keyboard.inline_keyboard:
+                        await progress.show_results(
+                            f"{choose_text}\nПодходящих раздач: {len(partial)} — "
+                            "остальные трекеры ещё ищут",
+                            keyboard,
+                        )
+        finally:
+            await progress.stop()
+            for task in tasks:
+                task.cancel()
+    except Exception as exc:
+        search_logger.error(
+            "Torrent search critical failure",
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+            exc_info=True,
+        )
+        if not progress.released:
+            await target_message.edit_text("Не удалось выполнить поиск по торрентам.")
+        return
+
+    for name, state in progress.providers.items():
+        search_logger.info(
+            "Total results across all queries",
+            provider=name,
+            total_count=state.found,
+            failed=not state.succeeded,
+            duration_ms=int(state.elapsed(perf_counter()) * 1000),
+        )
+
+    timing_note = "\n\n" + progress.summary()
+    try:
+        results, keyboard = build_results()
+    except Exception as exc:
+        search_logger.error(
+            "Failed to build torrent search results",
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+            exc_info=True,
+        )
+        if not progress.released:
+            await target_message.edit_text("Не удалось отобразить результаты поиска.")
+        return
+
+    duration_ms = int((perf_counter() - started_at) * 1000)
+    logger.bind(component="utility", operation="filter_results").info(
+        "Filter results completed",
+        count_before=len(raw_results),
+        count_after=len(results),
+        filtered_count=len(raw_results) - len(results),
+    )
+    if results:
+        _log_final_results_stats(results)
+
+    if progress.released:
+        # The user already opened a result or went back; the cached list is
+        # updated for "back to results", the message itself is theirs now.
+        search_logger.info(
+            "Search finished after the user left the results",
+            result_count=len(results),
+            duration_ms=duration_ms,
+        )
+        return
+
+    try:
+        if keyboard is None or not keyboard.inline_keyboard:
+            filtered_note = (
+                f"\nНайдено {len(raw_results)}, но ни одна раздача не подошла под фильтр."
+                if raw_results
+                else ""
+            )
+            await target_message.edit_text(
+                "По запросу ничего не найдено." + filtered_note + timing_note
+            )
+            search_logger.info("No torrent results found after filtering", duration_ms=duration_ms)
             return
 
         message_text = (
-            f"Выберите результат{' для «' + requested_item + '»' if requested_item else ''}:"
-            + timing_note
-            + f"\nПодходящих раздач: {len(results)} из {len(raw_results)}"
+            choose_text + timing_note + f"\nПодходящих раздач: {len(results)} из {len(raw_results)}"
         )
         await target_message.edit_text(message_text, reply_markup=keyboard)
-        duration_ms = int((perf_counter() - started_at) * 1000)
         search_logger.info(
             "Sent torrent search results",
             result_count=len(results),
             query_count=total_query_count,
             duration_ms=duration_ms,
         )
-
     except Exception as exc:
-        duration_ms = int((perf_counter() - started_at) * 1000)
         search_logger.error(
             "Failed to send torrent search results",
             error_type=type(exc).__name__,

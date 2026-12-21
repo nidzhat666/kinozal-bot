@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from utilities.search_progress import SearchProgress, format_duration
+from utilities.search_progress import SearchProgress, format_duration, release_message
 
 
 class FakeMessage:
@@ -109,3 +109,57 @@ async def test_edits_are_deduplicated_and_stop_after_stop():
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert len(message.texts) == 1
+
+
+class KeyboardMessage(FakeMessage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.chat = SimpleNamespace(id=1)
+        self.message_id = 42
+        self.markups: list[object] = []
+
+    async def edit_text(self, text: str, **kwargs: object) -> None:
+        self.texts.append(text)
+        self.markups.append(kwargs.get("reply_markup"))
+
+
+@pytest.mark.asyncio
+async def test_partial_results_keep_buttons_and_status_below():
+    clock = Clock()
+    message = KeyboardMessage()
+    progress = SearchProgress(
+        message, [(_provider("kinozal"), 1), (_provider("rutracker"), 1)], header="h", clock=clock
+    )
+    await progress.start()
+    clock.now += 3
+    progress.record_result("kinozal", 5)
+    keyboard = object()
+    await progress.show_results("Выберите результат:\nПодходящих раздач: 3", keyboard)
+
+    text = message.texts[-1]
+    assert text.startswith("Выберите результат:\nПодходящих раздач: 3\n\n⏱ 3.0 с")
+    assert "✅ Kinozal — 5 шт. за 3.0 с" in text
+    assert "⏳ RuTracker — ищу…" in text
+    assert message.markups[-1] is keyboard
+
+    # Status ticks keep the buttons attached.
+    clock.now += 5
+    await progress._flush()
+    assert message.markups[-1] is keyboard
+    await progress.stop()
+
+
+@pytest.mark.asyncio
+async def test_pressed_button_releases_message():
+    clock = Clock()
+    message = KeyboardMessage()
+    progress = SearchProgress(message, [(_provider("rutracker"), 1)], header="h", clock=clock)
+    await progress.start()
+
+    assert release_message(1, 42) is True
+    assert progress.released
+    clock.now += 5
+    await progress._flush(force=True)
+    assert len(message.texts) == 1
+    assert release_message(1, 42) is False
+    await progress.stop()

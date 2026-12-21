@@ -22,7 +22,7 @@ from utilities.logger_utils import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from aiogram.types import Message
+    from aiogram.types import InlineKeyboardMarkup, Message
 
     from torrents.interfaces import TorrentProviderProtocol
 
@@ -114,8 +114,38 @@ class ProviderProgress:
         return f"{'✅' if self.found else '➖'} {self.title}: {self.found} шт. за {elapsed}"
 
 
+_live: dict[tuple[int, int], SearchProgress] = {}
+
+
+def release_message(chat_id: int, message_id: int) -> bool:
+    """Stop live updates of a search message; the user took it over (pressed a button).
+
+    Returns True when a live search owned that message.
+    """
+    progress = _live.pop((chat_id, message_id), None)
+    if progress is None:
+        return False
+    progress._stopped = True
+    progress.released = True
+    return True
+
+
+def _message_key(message: Message) -> tuple[int, int] | None:
+    chat = getattr(message, "chat", None)
+    message_id = getattr(message, "message_id", None)
+    if chat is None or message_id is None:
+        return None
+    return (chat.id, message_id)
+
+
 class SearchProgress:
-    """Edits ``message`` with the live search status until ``stop`` is called."""
+    """Edits ``message`` with the live search status until ``stop`` is called.
+
+    Before any results exist the message shows only the per-tracker status.
+    Once ``show_results`` is called (some tracker finished first) the message
+    shows those results with their buttons, and the status of the trackers
+    still searching stays below them until the search ends.
+    """
 
     def __init__(
         self,
@@ -134,29 +164,53 @@ class SearchProgress:
             provider.name: ProviderProgress(provider, total, started_at=now)
             for provider, total in provider_queries
         }
+        self._body: str | None = None
+        self._reply_markup: InlineKeyboardMarkup | None = None
+        self._markup_dirty = False
         self._last_text: str | None = None
         self._last_edit_at = 0.0
         self._ticker: asyncio.Task[None] | None = None
         self._pending: set[asyncio.Task[None]] = set()
         self._edit_lock = asyncio.Lock()
         self._stopped = False
+        self.released = False
+
+    @property
+    def all_finished(self) -> bool:
+        return all(p.finished for p in self.providers.values())
 
     def render(self) -> str:
         now = self._clock()
-        lines = [self._header, f"⏱ {format_duration(now - self._started_at)}", ""]
-        lines.extend(p.render(now) for p in self.providers.values())
-        return "\n".join(lines)
+        status = [p.render(now) for p in self.providers.values()]
+        elapsed = f"⏱ {format_duration(now - self._started_at)}"
+        if self._body is not None:
+            return "\n".join([self._body, "", elapsed, *status])
+        return "\n".join([self._header, elapsed, "", *status])
 
     def summary(self) -> str:
         return "\n".join(p.summary() for p in self.providers.values())
 
     async def start(self) -> None:
+        if (key := _message_key(self._message)) is not None:
+            previous = _live.get(key)
+            if previous is not None:
+                previous._stopped = True
+            _live[key] = self
         await self._flush(force=True)
         self._ticker = asyncio.get_running_loop().create_task(self._tick())
+
+    async def show_results(self, body: str, reply_markup: InlineKeyboardMarkup) -> None:
+        """Show results found so far; the remaining trackers keep updating below."""
+        self._body = body
+        self._reply_markup = reply_markup
+        self._markup_dirty = True
+        await self._flush(force=True)
 
     async def stop(self) -> None:
         """Stop editing; after this the caller owns the message again."""
         self._stopped = True
+        if (key := _message_key(self._message)) is not None and _live.get(key) is self:
+            del _live[key]
         if self._ticker is not None:
             self._ticker.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -200,10 +254,10 @@ class SearchProgress:
             if not force and now - self._last_edit_at < _MIN_EDIT_INTERVAL_SECONDS:
                 return
             text = self.render()
-            if text == self._last_text:
+            if text == self._last_text and not self._markup_dirty:
                 return
             try:
-                await self._message.edit_text(text)
+                await self._message.edit_text(text, reply_markup=self._reply_markup)
             except TelegramRetryAfter as exc:
                 # Back off; the next tick retries with fresher text.
                 self._last_edit_at = now + exc.retry_after
@@ -214,3 +268,4 @@ class SearchProgress:
                 )
             self._last_text = text
             self._last_edit_at = now
+            self._markup_dirty = False

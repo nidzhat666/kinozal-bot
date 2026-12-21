@@ -18,10 +18,11 @@ def extract_text_without_command(message_text, command):
     return message_text[command_length:].strip()
 
 
-def redis_callback_save(callback_data: dict) -> str:
+def redis_callback_save(callback_data: dict, key: str | None = None) -> str:
+    """Store callback data for an hour; ``key`` overwrites an existing entry."""
     op_logger = logger.bind(component="utility", operation="redis_save")
     op_logger.debug("Saving callback data", callback_data=callback_data)
-    query_key = str(uuid.uuid4())
+    query_key = key or str(uuid.uuid4())
     serialized_data = json.dumps(callback_data)
 
     redis_client.set(query_key, serialized_data, ex=3600)
