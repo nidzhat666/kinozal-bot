@@ -30,6 +30,7 @@ from utilities.media_utils import (
     parse_video_quality,
     parse_year,
 )
+from utilities.search_progress import SearchProgress
 
 logger = get_logger(__name__)
 
@@ -89,9 +90,6 @@ def _build_provider_queries(
     return queries
 
 
-_TITLES = {"kinozal": "Kinozal", "rutracker": "RuTracker"}
-
-
 async def perform_torrent_search(
     query: str,
     message: Message,
@@ -140,28 +138,43 @@ async def perform_torrent_search(
         requested_type=requested_type,
     )
 
-    tasks_with_info: list[tuple[TorrentProviderProtocol, str, object]] = []
-    for provider in active_providers:
-        for q in provider_queries.get(provider.name, []):
-            tasks_with_info.append(
-                (
-                    provider,
-                    q,
-                    provider.search(
-                        q, requested_item=requested_item, requested_type=requested_type
-                    ),
-                )
-            )
-
-    if not tasks_with_info:
+    if total_query_count == 0:
         search_logger.warning("No queries to run", providers=[p.name for p in active_providers])
         await target_message.edit_text("По запросу ничего не найдено.")
         return
 
+    searched_providers = [p for p in active_providers if provider_queries.get(p.name)]
+    progress = SearchProgress(
+        target_message,
+        [(p, len(provider_queries[p.name])) for p in searched_providers],
+        header=f"🔎 Ищу «{requested_item or query}»",
+    )
+
+    async def run_query(provider: TorrentProviderProtocol, q: str) -> list[MovieSearchResult]:
+        try:
+            found = await provider.search(
+                q, requested_item=requested_item, requested_type=requested_type
+            )
+        except Exception as exc:
+            progress.record_failure(provider.name, exc)
+            raise
+        progress.record_result(provider.name, len(found) if isinstance(found, list) else 0)
+        return found
+
+    tasks_with_info: list[tuple[TorrentProviderProtocol, str, object]] = [
+        (provider, q, run_query(provider, q))
+        for provider in searched_providers
+        for q in provider_queries[provider.name]
+    ]
     tasks = [task for _, _, task in tasks_with_info]
 
     try:
-        results_list = await asyncio.gather(*tasks, return_exceptions=True)
+        await progress.start()
+        try:
+            results_list = await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            await progress.stop()
+        timing_note = "\n\n" + progress.summary()
         raw_results = []
         provider_stats: dict[str, int] = {}
         provider_ok: set[str] = set()
@@ -186,12 +199,9 @@ async def perform_torrent_search(
                     "Found torrents", provider=provider_name, query=query, count=count
                 )
 
-        failed_providers = [p.name for p in active_providers if p.name not in provider_ok]
-        failure_note = (
-            f"\n\n⚠️ Не удалось поискать: {', '.join(_TITLES.get(n, n) for n in failed_providers)}."
-            if failed_providers
-            else ""
-        )
+        failed_providers = [p.name for p in searched_providers if p.name not in provider_ok]
+        if failed_providers:
+            search_logger.warning("Providers failed", providers=failed_providers)
 
         for provider_name, total_count in provider_stats.items():
             search_logger.info(
@@ -225,7 +235,14 @@ async def perform_torrent_search(
     if not results:
         duration_ms = int((perf_counter() - started_at) * 1000)
         search_logger.info("No torrent results found after filtering", duration_ms=duration_ms)
-        await target_message.edit_text("По запросу ничего не найдено." + failure_note)
+        filtered_note = (
+            f"\nНайдено {len(raw_results)}, но ни одна раздача не подошла под фильтр."
+            if raw_results
+            else ""
+        )
+        await target_message.edit_text(
+            "По запросу ничего не найдено." + filtered_note + timing_note
+        )
         return
 
     results = _sort_and_group_results(results)
@@ -250,12 +267,13 @@ async def perform_torrent_search(
             season_number=season_number,
         )
         if not keyboard.inline_keyboard:
-            await target_message.edit_text("По запросу ничего не найдено." + failure_note)
+            await target_message.edit_text("По запросу ничего не найдено." + timing_note)
             return
 
         message_text = (
             f"Выберите результат{' для «' + requested_item + '»' if requested_item else ''}:"
-            + failure_note
+            + timing_note
+            + f"\nПодходящих раздач: {len(results)} из {len(raw_results)}"
         )
         await target_message.edit_text(message_text, reply_markup=keyboard)
         duration_ms = int((perf_counter() - started_at) * 1000)

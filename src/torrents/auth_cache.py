@@ -63,6 +63,12 @@ class CachedAuth:
             self._valid_until = loop.time() + self._ttl
             return cookies
 
+    @property
+    def in_progress(self) -> bool:
+        """True while a login runs (foreground ``get`` or background ``refresh``)."""
+        background = self._background is not None and not self._background.done()
+        return self._lock.locked() or background
+
     def invalidate(self) -> None:
         """Forget the cached cookies so the next ``get`` logs in again."""
         self._cookies = {}

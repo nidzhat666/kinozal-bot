@@ -552,6 +552,11 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
             fallback_on_failure=False,
         )
 
+    @property
+    def login_in_progress(self) -> bool:
+        """A browser login (Cloudflare challenge) is running right now."""
+        return self._auth.in_progress
+
     async def _login(self) -> dict[str, str]:
         cookies = await _authenticate(
             self._credentials,
