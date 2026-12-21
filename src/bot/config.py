@@ -14,7 +14,11 @@ RUTRACKER_CREDENTIALS = {
     "password": os.getenv("RUTRACKER_PASSWORD"),
 }
 KINOZAL_URL = "kinozal.guru"
-RUTRACKER_URL = "rutracker.org"
+# rutracker.net is the official mirror of rutracker.org (same accounts and
+# database). From the homeserver (AZ) rutracker.org answers in 20-40 s and
+# sometimes times out, rutracker.net in under a second. Set RUTRACKER_URL to
+# switch back if the mirror breaks.
+RUTRACKER_URL = os.getenv("RUTRACKER_URL", "rutracker.net")
 
 # Tracker login starts Chromium on demand (Xvfb + xdotool); its profile keeps
 # the tracker cookies between logins. Chromium and httpx share TRACKER_PROXY_URL

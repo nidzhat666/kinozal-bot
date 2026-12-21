@@ -57,6 +57,7 @@ Open `.env` and fill in the required variables:
 | `BROWSER_PROFILE_DIR` | Chromium profile with the tracker cookies (default `/data/profile`) | no |
 | `BROWSER_LOGIN_TIMEOUT_SECONDS` | Whole browser login deadline, seconds (default 300) | no |
 | `TRACKER_PROXY_URL` | Proxy for Chromium and httpx tracker requests | yes in production |
+| `RUTRACKER_URL` | RuTracker domain (default `rutracker.net`, the official mirror; `rutracker.org` is much slower from some regions) | no |
 | `PLEX_URL` / `PLEX_TOKEN` | Plex for library refresh | no |
 
 #### Cloudflare challenge on tracker login
