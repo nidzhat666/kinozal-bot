@@ -1,8 +1,9 @@
-"""Tests for the automated 2captcha browser login loop and the auth cache."""
+"""Tests for the automated X11 browser login loop and the auth cache."""
 
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,28 +23,11 @@ class Clock:
         self.now += seconds
 
 
-class FakeSolver:
-    def __init__(self, user_agent: str = "Solved/1.0") -> None:
-        self.calls: list[dict] = []
-        self.user_agent = user_agent
-        self.reported: list[str] = []
-
-    async def solve_turnstile(self, **kwargs) -> object:
-        from services.captcha_services import CaptchaSolution
-
-        self.calls.append(kwargs)
-        return CaptchaSolution(token="solved-token", user_agent=self.user_agent, task_id="1")
-
-    async def report_bad(self, task_id: str) -> None:
-        self.reported.append(task_id)
-
-
 class FakePage:
-    def __init__(self, state: dict, *, after_solve: dict | None = None) -> None:
+    def __init__(self, state: dict) -> None:
         self.state = state
-        self.after_solve = after_solve
+        self.frames: list[SimpleNamespace] = []
         self.values: dict[str, str] = {}
-        self.applied_tokens: list[str] = []
         self.submits = 0
 
     async def evaluate(self, expression: str, arg: object = None) -> object:
@@ -53,13 +37,6 @@ class FakePage:
             return len(arg)
         if expression is browser_login._READ_STATE_JS:
             return dict(self.state)
-        if expression is browser_login._APPLY_TOKEN_JS:
-            self.applied_tokens.append(str(arg))
-            if self.after_solve is not None:
-                self.state = dict(self.after_solve)
-            elif self.state.get("hasTokenField"):
-                self.state = {**self.state, "tokenValue": arg}
-            return True
         if expression is browser_login._SUBMIT_WHEN_READY_JS:
             if (
                 self.state.get("hasPassword")
@@ -73,15 +50,10 @@ class FakePage:
         raise AssertionError(f"unexpected script: {expression[:40]}")
 
 
-def _challenge(**overrides: object) -> dict:
-    return {
-        "sitekey": "site-key",
-        "action": "managed",
-        "cdata": "c-data",
-        "pagedata": "page-data",
-        "url": "https://tracker.example/login.php",
-        **overrides,
-    }
+def _challenge() -> SimpleNamespace:
+    return SimpleNamespace(
+        url="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/turnstile"
+    )
 
 
 async def _run(
@@ -89,122 +61,83 @@ async def _run(
     *,
     success_after_submit: bool = True,
     clock: Clock | None = None,
-    solver: FakeSolver | None = None,
-    timeout: float = 60,
+    timeout: float = 120,
 ):
     clock = clock or Clock()
-    user_agents: list[str] = []
 
     async def read_cookies() -> list[dict]:
         if success_after_submit and page.state.get("submitted"):
             return [{"name": "uid", "value": "1"}, {"name": "pass", "value": "x"}]
         return []
 
-    async def set_user_agent(value: str) -> None:
-        user_agents.append(value)
-
-    cookies = await wait_for_login(
+    return await wait_for_login(
         page=page,
         read_cookies=read_cookies,
         credential_fields={"username": "u", "password": "p"},
         success_cookie_names=("uid", "pass"),
         tracker_title="Kinozal",
         timeout_seconds=timeout,
-        solver=solver,
-        set_user_agent=set_user_agent,
+        display=":99",
         sleep=clock.sleep,
         clock=clock,
     )
-    return cookies, user_agents, clock
 
 
 @pytest.mark.asyncio
-async def test_cloudflare_challenge_is_solved_then_form_submitted():
-    solver = FakeSolver()
-    page = FakePage(
-        {"challenge": _challenge(), "hasPassword": False, "timeOrigin": 1},
-        after_solve={
-            "challenge": None,
-            "hasPassword": True,
-            "hasTokenField": False,
-            "timeOrigin": 2,
-        },
-    )
+async def test_login_form_is_filled_and_submitted():
+    page = FakePage({"hasPassword": True, "hasTokenField": False, "tokenValue": None})
 
-    cookies, user_agents, _ = await _run(page, solver=solver)
+    cookies = await _run(page)
 
     assert {c["name"] for c in cookies} == {"uid", "pass"}
-    assert len(solver.calls) == 1
-    assert solver.calls[0]["sitekey"] == "site-key"
-    assert solver.calls[0]["action"] == "managed"
-    assert solver.calls[0]["cdata"] == "c-data"
-    assert solver.calls[0]["pagedata"] == "page-data"
-    assert user_agents == ["Solved/1.0"]
-    assert page.applied_tokens == ["solved-token"]
     assert page.values == {"username": "u", "password": "p"}
     assert page.submits == 1
 
 
 @pytest.mark.asyncio
-async def test_turnstile_widget_on_login_form_is_solved():
-    solver = FakeSolver()
-    page = FakePage(
-        {
-            "challenge": _challenge(sitekey="form-site-key"),
-            "hasPassword": True,
-            "hasTokenField": True,
-            "tokenValue": "",
-            "timeOrigin": 1,
-        }
-    )
+async def test_cloudflare_challenge_is_clicked_then_form_submitted(monkeypatch):
+    page = FakePage({"hasPassword": False, "hasTokenField": False, "tokenValue": None})
+    page.frames = [_challenge()]
+    clicks: list[str] = []
 
-    cookies, user_agents, _ = await _run(page, solver=solver)
+    async def fake_click(_page, *, display):
+        clicks.append(display)
+        page.frames = []
+        page.state = {**page.state, "hasPassword": True}
+        return True
+
+    monkeypatch.setattr(browser_login, "_click_turnstile", fake_click)
+
+    cookies = await _run(page)
 
     assert {c["name"] for c in cookies} == {"uid", "pass"}
-    assert solver.calls[0]["sitekey"] == "form-site-key"
-    assert page.applied_tokens == ["solved-token"]
-    assert user_agents == ["Solved/1.0"]
+    assert clicks == [":99"]
+    assert page.values == {"username": "u", "password": "p"}
     assert page.submits == 1
 
 
 @pytest.mark.asyncio
-async def test_login_without_captcha_does_not_call_solver():
-    solver = FakeSolver()
-    page = FakePage(
-        {
-            "challenge": None,
-            "hasPassword": True,
-            "hasTokenField": False,
-            "timeOrigin": 1,
-        }
-    )
+async def test_challenge_gives_up_after_max_clicks(monkeypatch):
+    page = FakePage({"hasPassword": False, "hasTokenField": False, "tokenValue": None})
+    page.frames = [_challenge()]
+    clicks = 0
 
-    cookies, user_agents, _ = await _run(page, solver=solver)
+    async def fake_click(_page, *, display):
+        nonlocal clicks
+        clicks += 1
+        return True
 
-    assert {c["name"] for c in cookies} == {"uid", "pass"}
-    assert solver.calls == []
-    assert user_agents == []
-    assert page.submits == 1
+    monkeypatch.setattr(browser_login, "_click_turnstile", fake_click)
 
+    with pytest.raises(BrowserLoginError, match="after 3 clicks"):
+        await _run(page, timeout=120)
 
-@pytest.mark.asyncio
-async def test_missing_solver_fails_on_challenge():
-    page = FakePage({"challenge": _challenge(), "hasPassword": False, "timeOrigin": 1})
-
-    with pytest.raises(BrowserLoginError, match="TWOCAPTCHA_API_KEY"):
-        await _run(page, solver=None)
+    assert clicks == 3
 
 
 @pytest.mark.asyncio
 async def test_rejected_login_submits_only_once():
-    page = FakePage(
-        {
-            "challenge": None,
-            "hasPassword": True,
-            "hasTokenField": False,
-            "timeOrigin": 1,
-        }
-    )
+    page = FakePage({"hasPassword": True, "hasTokenField": False, "tokenValue": None})
 
     with pytest.raises(BrowserLoginError, match="not completed"):
         await _run(page, success_after_submit=False, timeout=20)
@@ -214,10 +147,67 @@ async def test_rejected_login_submits_only_once():
 
 @pytest.mark.asyncio
 async def test_timeout_raises():
-    page = FakePage({"challenge": None, "hasPassword": False, "timeOrigin": 1})
+    page = FakePage({"hasPassword": False, "hasTokenField": False, "tokenValue": None})
 
     with pytest.raises(BrowserLoginError, match="not completed"):
         await _run(page, timeout=10)
+
+
+def test_click_coordinates_include_chrome_and_infobar():
+    window = (0, 0, 1279, 899)
+    bbox = {"x": 191.5, "y": 304.0, "width": 300.0, "height": 65.0}
+
+    # With the --no-sandbox warning infobar the viewport is 88px shorter.
+    assert browser_login._click_coordinates(window=window, viewport=(1279, 756), bbox=bbox) == (
+        212,
+        480,
+    )
+    assert browser_login._click_coordinates(window=window, viewport=(1279, 812), bbox=bbox) == (
+        212,
+        424,
+    )
+
+
+def test_parse_window_geometry():
+    output = "WINDOW=1\nX=10\nY=20\nWIDTH=1280\nHEIGHT=900\nSCREEN=0\n"
+
+    assert browser_login._parse_window_geometry(output) == (10, 20, 1280, 900)
+
+    with pytest.raises(BrowserLoginError, match="geometry"):
+        browser_login._parse_window_geometry("WINDOW=1\n")
+
+
+def test_cookie_host_matching():
+    assert browser_login._cookie_matches_host(".rutracker.org", "rutracker.org")
+    assert browser_login._cookie_matches_host("rutracker.org", "rutracker.org")
+    assert browser_login._cookie_matches_host(".kinozal.guru", "kinozal.guru")
+    assert not browser_login._cookie_matches_host(".evil-rutracker.org", "rutracker.org")
+    assert not browser_login._cookie_matches_host("other.org", "rutracker.org")
+
+
+def test_adopt_copies_cookies_and_user_agent():
+    class Session:
+        def __init__(self) -> None:
+            import httpx
+
+            self.cookies = httpx.Cookies()
+            self.user_agent = "old"
+
+        def cookie_dict(self) -> dict[str, str]:
+            return {c.name: c.value for c in self.cookies.jar}
+
+    session = Session()
+    result = browser_login._adopt(
+        session,
+        [
+            {"name": "bb_session", "value": "s", "domain": ".rutracker.org", "path": "/"},
+            {"name": "cf_clearance", "value": "c", "domain": ".rutracker.org", "path": "/"},
+        ],
+        "Browser/1.0",
+    )
+
+    assert result == {"bb_session": "s", "cf_clearance": "c"}
+    assert session.user_agent == "Browser/1.0"
 
 
 @pytest.mark.asyncio
@@ -284,11 +274,3 @@ async def test_browser_logins_run_one_at_a_time(monkeypatch):
         login_in_browser(tracker_title="B", **kwargs),
     )
     assert peak == 1
-
-
-def test_cookie_host_matching():
-    assert browser_login._cookie_matches_host(".rutracker.org", "rutracker.org")
-    assert browser_login._cookie_matches_host("rutracker.org", "rutracker.org")
-    assert browser_login._cookie_matches_host(".kinozal.guru", "kinozal.guru")
-    assert not browser_login._cookie_matches_host(".evil-rutracker.org", "rutracker.org")
-    assert not browser_login._cookie_matches_host("other.org", "rutracker.org")

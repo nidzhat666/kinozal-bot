@@ -32,7 +32,7 @@ services:
     env_file:
       - .env
     # Browser profile (tracker cookies). Chromium runs only during a login;
-    # tracker and 2captcha traffic goes through the homeserver tracker-proxy.
+    # tracker traffic may go through the homeserver tracker-proxy.
     volumes:
       - browser-profile:/data
     stdin_open: true # docker run -i

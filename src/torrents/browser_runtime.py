@@ -1,10 +1,10 @@
 """Chromium started on demand, stopped right after.
 
 Nothing runs while the bot is idle. A tracker login starts a virtual screen
-(Xvfb) and Chromium with the persistent profile, reads or earns the cookies,
-and shuts everything down again. Chromium sends its traffic through the
-tracker proxy when one is configured, so Cloudflare binds clearance to the
-same IP as the bot's ``httpx`` session and 2captcha.
+(Xvfb) and Chromium with the persistent profile, earns the cookies, and shuts
+everything down again. Chromium sends its traffic through the tracker proxy
+when one is configured, so Cloudflare binds clearance to the same IP as the
+bot's ``httpx`` session.
 
 Chromium is launched by hand rather than through Playwright's ``launch``:
 Playwright adds automation flags (``--enable-automation``, a webdriver
@@ -118,6 +118,12 @@ class BrowserRuntime:
             "--window-position=0,0",
             f"--window-size={width},{height}",
             "--lang=ru-RU",
+            # Cloudflare Turnstile needs WebGL; the container has no GPU, so
+            # allow the bundled software renderer.
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+            "--ignore-gpu-blocklist",
             *([f"--proxy-server={self._proxy_url}"] if self._proxy_url else []),
             *self._extra_args,
             "about:blank",

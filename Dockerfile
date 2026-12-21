@@ -4,7 +4,7 @@ FROM python:3.12-slim
 # libatomic1: needed by Playwright's bundled node driver.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl bash ca-certificates libatomic1 \
-        chromium xvfb \
+        chromium xvfb xdotool \
         fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/* \
     && curl -LsSf https://astral.sh/uv/install.sh | sh \

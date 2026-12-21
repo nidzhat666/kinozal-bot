@@ -56,31 +56,29 @@ Open `.env` and fill in the required variables:
 | `RUTRACKER_USERNAME` / `RUTRACKER_PASSWORD` | Rutracker credentials | if `USE_RUTRACKER=1` |
 | `BROWSER_PROFILE_DIR` | Chromium profile with the tracker cookies (default `/data/profile`) | no |
 | `BROWSER_LOGIN_TIMEOUT_SECONDS` | Whole browser login deadline, seconds (default 300) | no |
-| `TRACKER_PROXY_URL` | Proxy for Chromium and httpx tracker requests (same egress IP as 2captcha) | yes in production |
-| `TWOCAPTCHA_API_KEY` | 2captcha API key for Cloudflare Turnstile on tracker login | if a challenge is shown |
-| `TWOCAPTCHA_PROXY_URL` | Public proxy URL (`http://user:pass@host:port`) passed to 2captcha `TurnstileTask` | yes in production |
-| `TWOCAPTCHA_TIMEOUT_SECONDS` | How long to wait for a 2captcha solution (default 180) | no |
-| `TWOCAPTCHA_POLL_INTERVAL_SECONDS` | 2captcha result polling interval (default 5) | no |
+| `TRACKER_PROXY_URL` | Proxy for Chromium and httpx tracker requests | yes in production |
 | `PLEX_URL` / `PLEX_TOKEN` | Plex for library refresh | no |
 
-#### Captcha on tracker login
+#### Cloudflare challenge on tracker login
 
 Kinozal and RuTracker sit behind Cloudflare. For a login the bot starts Chromium
-(with Xvfb) inside its own container, opens the login page and intercepts
-`turnstile.render` to grab the challenge parameters. It sends a 2captcha
-`TurnstileTask` **through the bot's own proxy**, then applies the returned token
-and `User-Agent` in the page, logs in and copies the cookies and `User-Agent`
-into the `TrackerSession`.
+(with Xvfb + `xdotool`) inside its own container, opens the login page through
+the browser UI and waits for the challenge. It clicks the Turnstile checkbox
+with a native X11 click (`xdotool`), fills the credentials and submits the form,
+then copies the cookies and `User-Agent` into the `TrackerSession`. Chromium is
+started with software WebGL enabled: Cloudflare's challenge does not complete
+without WebGL, and Playwright's synthetic mouse clicks are rejected on the
+challenge page.
 
-Chromium, `httpx` and 2captcha must use one egress IP, otherwise Cloudflare
-rejects the clearance. The homeserver runs a `tracker-proxy` container
-(gost): `:3128` is published with basic auth for 2captcha
-(`TWOCAPTCHA_PROXY_URL`), while the bot reaches it inside the docker network
-without auth (`TRACKER_PROXY_URL=http://tracker-proxy:3129`). The profile in
+Chromium and `httpx` share `TRACKER_PROXY_URL`, so Cloudflare sees one egress IP
+for the browser, clearances and requests. Cloudflare serves Turnstile assets
+from the IPv6-only `brunhild.challenges.cloudflare.com`, so the homeserver runs
+a host-network `tracker-proxy` (gost) that routes that host over Cloudflare WARP
+while tracker traffic still exits from the homeserver's public IP. The profile in
 `BROWSER_PROFILE_DIR` keeps the cookies (they last about a year), so most logins
-finish in seconds without a paid solve or a browser captcha prompt.
+finish in seconds without a browser challenge prompt.
 
-No noVNC or manual captcha solving is involved anymore.
+No noVNC, manual captcha solving or captcha service is involved.
 
 ### 3. Run locally
 

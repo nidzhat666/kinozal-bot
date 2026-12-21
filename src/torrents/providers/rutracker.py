@@ -41,9 +41,9 @@ _RETRY_BACKOFF_SECONDS = (0.5, 1.5)
 # would only start Chromium for nothing.
 _AUTH_TTL_SECONDS = 24 * 60 * 60
 _AUTH_FAILURE_COOLDOWN = 60
-_LOGIN_FAILED_MESSAGE = "Rutracker: could not log in (Cloudflare/2captcha failed?)"
-_DEFAULT_HTTP_TIMEOUT = 4.0
-_DETAIL_HTTP_TIMEOUT = 8.0
+_LOGIN_FAILED_MESSAGE = "Rutracker: could not log in (Cloudflare challenge failed?)"
+_DEFAULT_HTTP_TIMEOUT = 30.0
+_DETAIL_HTTP_TIMEOUT = 30.0
 
 
 def get_url(path: str = "") -> str:
@@ -199,7 +199,7 @@ async def _authenticate(
     session: TrackerSession,
     fresh: bool = False,
 ) -> dict[str, str]:
-    """Log in through the on-demand browser (2captcha for Turnstile); return cookies."""
+    """Log in through the on-demand browser (native click on Turnstile); return cookies."""
     started_at = perf_counter()
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="auth_start")
     logger.info("Authentication started", fresh=fresh)
@@ -806,8 +806,8 @@ class RutrackerTorrentProvider(TorrentProviderProtocol):
     async def _with_challenge_retry(self, call: Callable[[], Awaitable[T]]) -> T:
         """Run ``call``; on a Cloudflare page, log in again and retry.
 
-        Waits for the automated browser login (with a 2captcha solve when
-        Cloudflare asks) so the caller gets real results instead of an empty answer.
+        Waits for the automated browser login (which clicks the Cloudflare
+        challenge) so the caller gets real results instead of an empty answer.
         Cookies the session already used are known to be stale, so those go
         straight to a fresh login; otherwise (e.g. after a restart) the
         browser profile's cookies are tried first, which needs no one.

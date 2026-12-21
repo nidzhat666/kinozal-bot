@@ -40,7 +40,7 @@ PROVIDER_NAME = "kinozal"
 # would only start Chromium for nothing.
 _AUTH_TTL_SECONDS = 24 * 60 * 60
 _AUTH_FAILURE_COOLDOWN = 60
-_LOGIN_FAILED_MESSAGE = "Kinozal: could not log in (Cloudflare/2captcha failed?)"
+_LOGIN_FAILED_MESSAGE = "Kinozal: could not log in (Cloudflare challenge failed?)"
 
 
 class _SessionExpiredError(KinozalApiError):
@@ -172,9 +172,9 @@ async def _get_text(
 
     try:
         if session is not None:
-            response = await session.get(url, params=params)
+            response = await session.get(url, params=params, timeout=30.0)
         else:
-            async with httpx.AsyncClient(follow_redirects=True) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
                 response = await client.get(url, params=params)
         duration_ms = int((perf_counter() - start_time) * 1000)
         logger.info(
@@ -495,7 +495,7 @@ async def _authenticate(
     session: TrackerSession,
     fresh: bool = False,
 ) -> dict[str, str]:
-    """Log in through the on-demand browser (2captcha for Turnstile); return cookies."""
+    """Log in through the on-demand browser (native click on Turnstile); return cookies."""
     started_at = perf_counter()
     logger = get_provider_logger(PROVIDER_NAME).bind(operation="auth_start")
     logger.info("Authentication started", fresh=fresh)
@@ -594,8 +594,8 @@ class KinozalTorrentProvider(TorrentProviderProtocol):
     async def _with_challenge_retry(self, call: Callable[[], Awaitable[T]]) -> T:
         """Run ``call``; on a Cloudflare page, log in again and retry.
 
-        Waits for the automated browser login (with a 2captcha solve when
-        Cloudflare asks) so the caller gets real results instead of an empty answer.
+        Waits for the automated browser login (which clicks the Cloudflare
+        challenge) so the caller gets real results instead of an empty answer.
         Cookies the session already used are known to be stale, so those go
         straight to a fresh login; otherwise (e.g. after a restart) the
         browser profile's cookies are tried first, which needs no one.

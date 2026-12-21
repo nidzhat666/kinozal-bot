@@ -16,18 +16,13 @@ RUTRACKER_CREDENTIALS = {
 KINOZAL_URL = "kinozal.guru"
 RUTRACKER_URL = "rutracker.org"
 
-# Tracker login goes through a Chromium the bot starts on demand. Cloudflare
-# Turnstile is solved by 2captcha through our own proxy, so the solver, the
-# browser and httpx share one egress IP. Chromium runs only during a login; its
-# profile (cookies) persists here.
+# Tracker login starts Chromium on demand (Xvfb + xdotool); its profile keeps
+# the tracker cookies between logins. Chromium and httpx share TRACKER_PROXY_URL
+# so Cloudflare sees one egress IP for the browser, cookies and requests.
 BROWSER_EXECUTABLE = os.getenv("BROWSER_EXECUTABLE", "chromium")
 BROWSER_PROFILE_DIR = os.getenv("BROWSER_PROFILE_DIR", "/data/profile")
 BROWSER_LOGIN_TIMEOUT_SECONDS = float(os.getenv("BROWSER_LOGIN_TIMEOUT_SECONDS", "300"))
 TRACKER_PROXY_URL = os.getenv("TRACKER_PROXY_URL")
-TWOCAPTCHA_API_KEY = os.getenv("TWOCAPTCHA_API_KEY")
-TWOCAPTCHA_PROXY_URL = os.getenv("TWOCAPTCHA_PROXY_URL")
-TWOCAPTCHA_TIMEOUT_SECONDS = float(os.getenv("TWOCAPTCHA_TIMEOUT_SECONDS", "180"))
-TWOCAPTCHA_POLL_INTERVAL_SECONDS = float(os.getenv("TWOCAPTCHA_POLL_INTERVAL_SECONDS", "5"))
 
 QBT_CREDENTIALS = {"username": os.getenv("QBT_USERNAME"), "password": os.getenv("QBT_PASSWORD")}
 QBT_HOST = os.getenv("QBT_HOST")

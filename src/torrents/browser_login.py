@@ -1,41 +1,48 @@
-"""Tracker login through an on-demand Chromium and 2captcha.
+"""Tracker login through an on-demand Chromium and a native X11 click.
 
 For a login the bot starts Chromium on demand (``browser_runtime``), drives it
-over the Chrome DevTools Protocol, opens the tracker's login page and fills in
-the credentials. A Cloudflare Turnstile challenge is solved by 2captcha using
-the bot's own proxy, so the solver, the browser and ``httpx`` share the same IP.
-The returned token is passed to the page callback and the resulting cookies and
-User-Agent are copied into the ``TrackerSession``.
+over the Chrome DevTools Protocol and fills in the tracker's credentials. A
+Cloudflare Turnstile challenge is solved by clicking its checkbox with a real
+X11 mouse event (``xdotool``): Cloudflare rejects Playwright's synthetic mouse
+clicks on challenge pages, while an XTEST click is accepted. The browser also
+needs WebGL enabled (software SwiftShader is enough in the container).
 
 The browser profile is persistent, so a later login usually finds the tracker
-cookies already there and finishes in seconds without a paid solve.
+cookies already there and finishes in seconds without a challenge.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import shutil
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
-from services.captcha_services import CaptchaError, TwoCaptchaClient
 from torrents.browser_runtime import BrowserRuntime, BrowserStartError
 from utilities.logger_utils import get_provider_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from playwright.async_api import Browser, Playwright
+    from playwright.async_api import Browser, Page, Playwright
     from structlog.stdlib import BoundLogger
 
-    from services.captcha_services import CaptchaSolution
     from torrents.session import TrackerSession
 
-_POLL_INTERVAL_SECONDS = 2.0
+_POLL_INTERVAL_SECONDS = 1.0
 _STEP_TIMEOUT_SECONDS = 10.0
-_MAX_SOLVES = 2
+_CHALLENGE_LOAD_SECONDS = 10.0
+_POST_CLICK_WAIT_SECONDS = 5.0
+_CLICK_RETRY_GRACE_SECONDS = 12.0
+_MAX_CLICKS = 3
+_CLICK_OFFSET_X = 21.0
+_CLICK_OFFSET_Y = 33.0
+_DEFAULT_DISPLAY = ":99"
+_XDOTOOL_TIMEOUT_SECONDS = 5.0
+_CHALLENGE_HOST = "challenges.cloudflare.com"
 
 _FILL_JS = """
 (fields) => {
@@ -52,77 +59,18 @@ _FILL_JS = """
 }
 """
 
-_TURNSTILE_HOOK_JS = """
-(() => {
-  if (window.__trackerTurnstileHookInstalled) return;
-  window.__trackerTurnstileHookInstalled = true;
-  window.__trackerTurnstile = null;
-  window.__trackerTurnstileCallback = null;
-  const attach = () => {
-    if (!window.turnstile || window.turnstile.__trackerHooked) return false;
-    window.turnstile.render = (container, options) => {
-      const opts = options || {};
-      window.__trackerTurnstile = {
-        sitekey: opts.sitekey || null,
-        action: opts.action || null,
-        cdata: opts.cData || null,
-        pagedata: opts.chlPageData || null,
-        url: window.location.href || null,
-      };
-      window.__trackerTurnstileCallback =
-        typeof opts.callback === "function" ? opts.callback : null;
-      return "tracker-turnstile-held";
-    };
-    window.turnstile.__trackerHooked = true;
-    return true;
-  };
-  const timer = setInterval(() => {
-    if (attach()) clearInterval(timer);
-  }, 10);
-})();
-"""
-
 _READ_STATE_JS = """
 () => {
-  const challenge = window.__trackerTurnstile || null;
   const password = document.querySelector('input[type="password"]');
   const tokenField = document.querySelector('[name="cf-turnstile-response"]');
   const sitekeyEl = document.querySelector('[data-sitekey]');
   return {
-    challenge: challenge,
     hasPassword: Boolean(password),
     hasTokenField: Boolean(tokenField),
     tokenValue: tokenField ? tokenField.value : null,
     formSitekey: sitekeyEl ? sitekeyEl.getAttribute('data-sitekey') : null,
     url: window.location.href || '',
-    timeOrigin: window.performance ? window.performance.timeOrigin : 0,
   };
-}
-"""
-
-_APPLY_TOKEN_JS = """
-(token) => {
-  const callback = window.__trackerTurnstileCallback;
-  window.__trackerTurnstile = null;
-  window.__trackerTurnstileCallback = null;
-  let callbackCalled = false;
-  if (typeof callback === "function") {
-    try {
-      callback(token);
-      callbackCalled = true;
-    } catch (error) {
-      callbackCalled = false;
-    }
-  }
-  const fields = document.querySelectorAll('[name="cf-turnstile-response"]');
-  for (const input of fields) {
-    if (!input.value) {
-      input.value = token;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-  }
-  return callbackCalled;
 }
 """
 
@@ -142,32 +90,15 @@ _SUBMIT_WHEN_READY_JS = """
 """
 
 
+_browser_lock = asyncio.Lock()
+
+
 class BrowserLoginError(Exception):
-    """The browser login did not finish (timeout, captcha error, browser unreachable...)."""
+    """The browser login did not finish (timeout, browser unreachable...)."""
 
 
 class _Page(Protocol):
-    async def goto(self, url: str, **kwargs: object) -> object: ...
     async def evaluate(self, expression: str, arg: object = None) -> object: ...
-    async def bring_to_front(self) -> None: ...
-
-
-class _TurnstileSolver(Protocol):
-    async def solve_turnstile(
-        self,
-        *,
-        sitekey: str,
-        page_url: str,
-        action: str | None = None,
-        cdata: str | None = None,
-        pagedata: str | None = None,
-        user_agent: str | None = None,
-    ) -> CaptchaSolution: ...
-
-    async def report_bad(self, task_id: str) -> None: ...
-
-
-_browser_lock = asyncio.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,47 +109,25 @@ class BrowserLoginSettings:
     extra_args: tuple[str, ...] = field(default_factory=tuple)
     cdp_port: int = 9222
     proxy_url: str | None = None
-    twocaptcha_api_key: str | None = None
-    twocaptcha_proxy_url: str | None = None
-    twocaptcha_timeout_seconds: float = 180.0
-    twocaptcha_poll_interval_seconds: float = 5.0
+    display: str = _DEFAULT_DISPLAY
 
 
 def configured_settings() -> BrowserLoginSettings | None:
-    """Settings from the environment, or ``None`` when no Chromium is installed."""
+    """Settings from the environment, or ``None`` when the tools are missing."""
     from bot.config import (
         BROWSER_EXECUTABLE,
         BROWSER_LOGIN_TIMEOUT_SECONDS,
         BROWSER_PROFILE_DIR,
         TRACKER_PROXY_URL,
-        TWOCAPTCHA_API_KEY,
-        TWOCAPTCHA_POLL_INTERVAL_SECONDS,
-        TWOCAPTCHA_PROXY_URL,
-        TWOCAPTCHA_TIMEOUT_SECONDS,
     )
 
-    if not shutil.which(BROWSER_EXECUTABLE):
+    if not shutil.which(BROWSER_EXECUTABLE) or not shutil.which("xdotool"):
         return None
     return BrowserLoginSettings(
         profile_dir=BROWSER_PROFILE_DIR,
         timeout_seconds=BROWSER_LOGIN_TIMEOUT_SECONDS,
         executable=BROWSER_EXECUTABLE,
         proxy_url=TRACKER_PROXY_URL,
-        twocaptcha_api_key=TWOCAPTCHA_API_KEY,
-        twocaptcha_proxy_url=TWOCAPTCHA_PROXY_URL,
-        twocaptcha_timeout_seconds=TWOCAPTCHA_TIMEOUT_SECONDS,
-        twocaptcha_poll_interval_seconds=TWOCAPTCHA_POLL_INTERVAL_SECONDS,
-    )
-
-
-def _create_solver(settings: BrowserLoginSettings) -> TwoCaptchaClient | None:
-    if not settings.twocaptcha_api_key:
-        return None
-    return TwoCaptchaClient(
-        settings.twocaptcha_api_key,
-        proxy_url=settings.twocaptcha_proxy_url,
-        timeout_seconds=settings.twocaptcha_timeout_seconds,
-        poll_interval_seconds=settings.twocaptcha_poll_interval_seconds,
     )
 
 
@@ -246,188 +155,225 @@ def _adopt(session: TrackerSession, cookies: list[dict], user_agent: str | None)
     return session.cookie_dict()
 
 
-async def _fill_credentials(page: _Page, credential_fields: dict[str, str]) -> None:
-    # Set the values from JS: Playwright's fill() waits for animation frames,
-    # which Chromium does not draw for a window it thinks is hidden (Xvfb, no
-    # window manager), so it hung until its timeout and left the form empty.
+def _parse_window_geometry(output: str) -> tuple[int, int, int, int]:
+    """Parse ``xdotool getwindowgeometry --shell`` output for the first window."""
+    values: dict[str, str] = {}
+    for line in output.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values.setdefault(key.strip(), value.strip())
     try:
-        await asyncio.wait_for(page.evaluate(_FILL_JS, credential_fields), _STEP_TIMEOUT_SECONDS)
-    except Exception:  # the page may navigate under us; retried next tick
-        return
+        return (
+            int(values["X"]),
+            int(values["Y"]),
+            int(values["WIDTH"]),
+            int(values["HEIGHT"]),
+        )
+    except (KeyError, ValueError) as exc:
+        raise BrowserLoginError("Could not determine the Chromium window geometry") from exc
 
 
-def _challenge_signature(challenge: dict, time_origin: object) -> tuple[object, ...]:
-    return (
-        challenge.get("sitekey"),
-        challenge.get("action"),
-        challenge.get("cdata"),
-        challenge.get("pagedata"),
-        challenge.get("url"),
-        time_origin,
-    )
-
-
-async def _read_state(page: _Page) -> dict:
-    try:
-        state = await asyncio.wait_for(page.evaluate(_READ_STATE_JS), _STEP_TIMEOUT_SECONDS)
-    except Exception:
-        return {}
-    return state if isinstance(state, dict) else {}
-
-
-async def _solve_challenge(
+def _click_coordinates(
     *,
-    page: _Page,
-    challenge: dict,
-    solver: _TurnstileSolver | None,
-    set_user_agent: Callable[[str], Awaitable[None]] | None,
-    tracker_title: str,
-    logger: BoundLogger,
-) -> CaptchaSolution:
-    sitekey = challenge.get("sitekey")
-    if not sitekey:
-        raise BrowserLoginError(f"{tracker_title}: Turnstile challenge has no sitekey")
-    if solver is None:
-        raise BrowserLoginError(
-            f"{tracker_title}: Cloudflare Turnstile requires TWOCAPTCHA_API_KEY"
-        )
+    window: tuple[int, int, int, int],
+    viewport: tuple[int, int],
+    bbox: dict[str, float],
+) -> tuple[int, int]:
+    """Map the checkbox position inside the viewport to X11 root coordinates."""
+    win_x, win_y, win_w, win_h = window
+    inner_w, inner_h = viewport
+    offset_x = win_w - inner_w
+    offset_y = win_h - inner_h
+    x = int(win_x + offset_x + bbox["x"] + _CLICK_OFFSET_X)
+    y = int(win_y + offset_y + bbox["y"] + _CLICK_OFFSET_Y)
+    return x, y
 
+
+async def _xdotool(
+    *args: str,
+    display: str = _DEFAULT_DISPLAY,
+    capture: bool = False,
+) -> str:
+    env = {**os.environ, "DISPLAY": display}
+    process = await asyncio.create_subprocess_exec(
+        "xdotool",
+        *args,
+        env=env,
+        stdout=asyncio.subprocess.PIPE if capture else asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
     try:
-        solution = await solver.solve_turnstile(
-            sitekey=str(sitekey),
-            page_url=str(challenge.get("url") or ""),
-            action=challenge.get("action"),
-            cdata=challenge.get("cdata"),
-            pagedata=challenge.get("pagedata"),
+        stdout, stderr = await asyncio.wait_for(process.communicate(), _XDOTOOL_TIMEOUT_SECONDS)
+    except TimeoutError as exc:
+        process.kill()
+        with contextlib.suppress(Exception):
+            await process.wait()
+        raise BrowserLoginError("xdotool timed out") from exc
+    if process.returncode != 0:
+        detail = (stderr or b"").decode(errors="replace").strip()[:200]
+        raise BrowserLoginError(f"xdotool {args[0]} failed{f': {detail}' if detail else ''}")
+    return (stdout or b"").decode() if capture else ""
+
+
+async def _navigate_natively(url: str, *, display: str) -> None:
+    """Open ``url`` through the browser UI instead of Playwright's page.goto."""
+    await _xdotool("key", "ctrl+l", display=display)
+    await asyncio.sleep(0.3)
+    await _xdotool("type", "--delay", "12", url, display=display)
+    await asyncio.sleep(0.2)
+    await _xdotool("key", "Return", display=display)
+
+
+async def _window_geometry(*, display: str) -> tuple[int, int, int, int]:
+    output = await _xdotool(
+        "search",
+        "--onlyvisible",
+        "--class",
+        "chromium",
+        "getwindowgeometry",
+        "--shell",
+        display=display,
+        capture=True,
+    )
+    return _parse_window_geometry(output)
+
+
+def _challenge_frame(page: Page) -> object | None:
+    for frame in page.frames:
+        if _CHALLENGE_HOST in frame.url:
+            return frame
+    return None
+
+
+async def _click_turnstile(page: Page, *, display: str) -> bool:
+    """Click the Turnstile checkbox with a native X11 click.
+
+    Must be called without evaluating page JavaScript first: reading the
+    challenge page's DOM can make Cloudflare reject the verification.
+    """
+    frame = _challenge_frame(page)
+    if frame is None:
+        return False
+    try:
+        element = await frame.frame_element()
+        bbox = await element.bounding_box()
+    except Exception:
+        return False
+    if not bbox or bbox.get("width", 0) <= 0 or bbox.get("height", 0) <= 0:
+        return False
+
+    viewport = await page.evaluate("({w: innerWidth, h: innerHeight})")
+    window = await _window_geometry(display=display)
+    x, y = _click_coordinates(
+        window=window,
+        viewport=(int(viewport["w"]), int(viewport["h"])),
+        bbox=bbox,
+    )
+    await _xdotool("mousemove", str(x - 30), str(y + 5), display=display)
+    await asyncio.sleep(0.25)
+    await _xdotool("mousemove", str(x), str(y), display=display)
+    await asyncio.sleep(0.25)
+    await _xdotool("click", "1", display=display)
+    return True
+
+
+async def _fill_credentials(page: _Page, credential_fields: dict[str, str]) -> int:
+    try:
+        filled = await asyncio.wait_for(
+            page.evaluate(_FILL_JS, credential_fields), _STEP_TIMEOUT_SECONDS
         )
-    except CaptchaError as exc:
-        raise BrowserLoginError(f"{tracker_title}: {exc}") from exc
-
-    if solution.user_agent and set_user_agent is not None:
-        try:
-            await set_user_agent(solution.user_agent)
-        except Exception as exc:
-            raise BrowserLoginError(f"{tracker_title}: failed to set User-Agent: {exc}") from exc
-
-    # Passing the token to the page callback may navigate, destroying the
-    # execution context; that is expected and the next poll sees the new page.
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(
-            page.evaluate(_APPLY_TOKEN_JS, solution.token),
-            _STEP_TIMEOUT_SECONDS,
-        )
-
-    logger.info("Turnstile solved", cost=solution.cost, task_id=solution.task_id)
-    return solution
+    except Exception:
+        return 0
+    return int(filled) if isinstance(filled, (int, float)) else 0
 
 
 async def wait_for_login(
     *,
-    page: _Page,
+    page: Page,
     read_cookies: Callable[[], Awaitable[list[dict]]],
     credential_fields: dict[str, str],
     success_cookie_names: tuple[str, ...],
     tracker_title: str,
     timeout_seconds: float,
-    solver: _TurnstileSolver | None = None,
-    set_user_agent: Callable[[str], Awaitable[None]] | None = None,
-    max_solves: int = _MAX_SOLVES,
+    display: str = _DEFAULT_DISPLAY,
+    logger: BoundLogger | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     clock: Callable[[], float] | None = None,
 ) -> list[dict]:
-    """Poll the page until the tracker issues its auth cookies.
+    """Wait for the login page, click the Turnstile challenge and submit the form.
 
-    Solves a Cloudflare Turnstile challenge with the configured solver, applies
-    the returned token and User-Agent, then fills and submits the login form
-    once the form is visible.
+    The login page has to be loaded by the caller before this coroutine starts.
+    Cloudflare needs a moment to render the challenge before a click registers,
+    so the first action is delayed for ``_CHALLENGE_LOAD_SECONDS``.
     """
-    logger = get_provider_logger("browser_login").bind(tracker=tracker_title)
+    logger = logger or get_provider_logger("browser_login").bind(tracker=tracker_title)
     clock = clock or asyncio.get_running_loop().time
     started = clock()
-    solves = 0
+    await sleep(_CHALLENGE_LOAD_SECONDS)
+
+    clicks = 0
+    last_click: float | None = None
+    filled = False
     submitted = False
-    solved_challenges: set[tuple[object, ...]] = set()
 
     while True:
-        cookies = await asyncio.wait_for(read_cookies(), _STEP_TIMEOUT_SECONDS)
-        if _matching(cookies, success_cookie_names):
-            return cookies
-
         if clock() - started >= timeout_seconds:
             raise BrowserLoginError(
                 f"{tracker_title}: login was not completed within {int(timeout_seconds)} s"
             )
 
-        state = await _read_state(page)
-        time_origin = state.get("timeOrigin")
-        challenge = state.get("challenge")
-        if not isinstance(challenge, dict) or not challenge.get("sitekey"):
-            form_sitekey = state.get("formSitekey")
-            if form_sitekey:
-                challenge = {
-                    "sitekey": form_sitekey,
-                    "url": state.get("url"),
-                    "action": None,
-                    "cdata": None,
-                    "pagedata": None,
-                }
+        has_challenge = _challenge_frame(page) is not None
+        if has_challenge:
+            if last_click is not None and clock() - last_click < _CLICK_RETRY_GRACE_SECONDS:
+                await sleep(_POLL_INTERVAL_SECONDS)
+                continue
+            if clicks >= _MAX_CLICKS:
+                raise BrowserLoginError(
+                    f"{tracker_title}: Cloudflare challenge was not solved after {_MAX_CLICKS} clicks"
+                )
+            clicked = await _click_turnstile(page, display=display)
+            if clicked:
+                clicks += 1
+                last_click = clock()
+                logger.info("Turnstile challenge clicked", attempt=clicks)
+                await sleep(_POST_CLICK_WAIT_SECONDS)
             else:
-                challenge = None
+                await sleep(_POLL_INTERVAL_SECONDS)
+            continue
 
-        has_password = bool(state.get("hasPassword"))
-        has_token_field = bool(state.get("hasTokenField"))
-        token_value = state.get("tokenValue")
+        cookies = await asyncio.wait_for(read_cookies(), _STEP_TIMEOUT_SECONDS)
+        if _matching(cookies, success_cookie_names):
+            return cookies
 
-        if has_password:
-            await _fill_credentials(page, credential_fields)
-            needs_form_solve = has_token_field and not token_value
-            if needs_form_solve and challenge is not None:
-                signature = _challenge_signature(challenge, time_origin)
-                if signature not in solved_challenges:
-                    if solves >= max_solves:
-                        raise BrowserLoginError(
-                            f"{tracker_title}: Turnstile was not accepted after {max_solves} solves"
-                        )
-                    await _solve_challenge(
-                        page=page,
-                        challenge=challenge,
-                        solver=solver,
-                        set_user_agent=set_user_agent,
-                        tracker_title=tracker_title,
-                        logger=logger,
-                    )
-                    solved_challenges.add(signature)
-                    solves += 1
-                    await sleep(_POLL_INTERVAL_SECONDS)
-                    continue
-            elif not needs_form_solve and not submitted:
+        try:
+            state = await asyncio.wait_for(page.evaluate(_READ_STATE_JS), _STEP_TIMEOUT_SECONDS)
+        except Exception:
+            await sleep(_POLL_INTERVAL_SECONDS)
+            continue
+        if not isinstance(state, dict):
+            await sleep(_POLL_INTERVAL_SECONDS)
+            continue
+
+        if state.get("hasPassword"):
+            if not filled:
+                await _fill_credentials(page, credential_fields)
+                filled = True
+                await sleep(0.5)
+            if not submitted:
                 try:
                     submit_state = await asyncio.wait_for(
                         page.evaluate(_SUBMIT_WHEN_READY_JS), _STEP_TIMEOUT_SECONDS
                     )
                 except Exception:
                     submit_state = "navigating"
+                logger.info("Login form submit", result=submit_state)
                 # Submit at most once: a rejected login re-renders the form, and
                 # looping on it could lock the account.
                 submitted = submit_state == "submitted"
-        elif challenge is not None:
-            signature = _challenge_signature(challenge, time_origin)
-            if signature not in solved_challenges:
-                if solves >= max_solves:
-                    raise BrowserLoginError(
-                        f"{tracker_title}: Cloudflare challenge was not cleared after "
-                        f"{max_solves} solves"
-                    )
-                await _solve_challenge(
-                    page=page,
-                    challenge=challenge,
-                    solver=solver,
-                    set_user_agent=set_user_agent,
-                    tracker_title=tracker_title,
-                    logger=logger,
-                )
-                solved_challenges.add(signature)
-                solves += 1
+                if submitted:
+                    await sleep(_POLL_INTERVAL_SECONDS)
+                    continue
 
         await sleep(_POLL_INTERVAL_SECONDS)
 
@@ -478,7 +424,6 @@ async def _login_in_browser(
 
     logger = get_provider_logger("browser_login").bind(tracker=tracker_title)
     host = urlsplit(base_url).hostname or ""
-    solver = _create_solver(settings)
 
     runtime = BrowserRuntime(
         profile_dir=settings.profile_dir,
@@ -486,6 +431,7 @@ async def _login_in_browser(
         proxy_url=settings.proxy_url,
         extra_args=settings.extra_args,
         cdp_port=settings.cdp_port,
+        display=settings.display,
     )
     try:
         async with runtime, async_playwright() as playwright:
@@ -501,7 +447,6 @@ async def _login_in_browser(
                     credential_fields=credential_fields,
                     success_cookie_names=success_cookie_names,
                     fresh=fresh,
-                    solver=solver,
                     logger=logger,
                 )
             finally:
@@ -522,14 +467,11 @@ async def _drive(
     credential_fields: dict[str, str],
     success_cookie_names: tuple[str, ...],
     fresh: bool,
-    solver: _TurnstileSolver | None,
     logger: BoundLogger,
 ) -> dict[str, str]:
     context = browser.contexts[0] if browser.contexts else await browser.new_context()
 
     async def read_cookies() -> list[dict]:
-        # All of the tracker's cookies, whatever their path: RuTracker sets
-        # bb_session on /forum/, which cookies(base_url) would skip.
         return [
             cookie
             for cookie in await context.cookies()
@@ -545,20 +487,11 @@ async def _drive(
             logger.info("Reusing tracker cookies from the browser profile")
             return _adopt(session, stored, await _user_agent(browser))
 
-    page = await context.new_page()
-    cdp = await context.new_cdp_session(page)
-    await page.add_init_script(_TURNSTILE_HOOK_JS)
-
-    async def set_user_agent(user_agent: str) -> None:
-        await cdp.send("Emulation.setUserAgentOverride", {"userAgent": user_agent})
-
-    try:
-        await page.goto(login_url, wait_until="domcontentloaded", timeout=30_000)
-    except Exception as exc:
-        # A Cloudflare interstitial may keep the page "loading"; the challenge
-        # hook and the login loop still see it.
-        logger.warning("Login page did not settle", error_message=str(exc))
-    await page.bring_to_front()
+    # The default about:blank tab is already focused and sits in a stable
+    # window; reusing it avoids an extra tab and keeps xdotool coordinates
+    # predictable.
+    page = context.pages[0] if context.pages else await context.new_page()
+    await _navigate_natively(login_url, display=settings.display)
 
     cookies = await wait_for_login(
         page=page,
@@ -567,10 +500,10 @@ async def _drive(
         success_cookie_names=success_cookie_names,
         tracker_title=tracker_title,
         timeout_seconds=settings.timeout_seconds,
-        solver=solver,
-        set_user_agent=set_user_agent,
+        display=settings.display,
+        logger=logger,
     )
-    user_agent = await page.evaluate("navigator.userAgent")
+    user_agent = await _user_agent(browser)
     logger.info("Browser login succeeded")
     return _adopt(session, cookies, user_agent)
 
